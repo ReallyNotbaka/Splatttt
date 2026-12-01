@@ -37,6 +37,13 @@ class ReconstructionConfig:
     recon_mode: str = "tsdf"
     preset_name: str = ""
     out_dir: str = "outputs"
+    use_cache: bool = True
+    sfm_features: str = "auto"
+    gs_steps: int = 0
+    gs_max_dim: int = 0
+    gs_cap_max: int = 0
+    gs_sh_degree: int = -1
+    refine_poses: bool = False
 
     @classmethod
     def from_preset(cls, preset: Preset) -> "ReconstructionConfig":
@@ -83,13 +90,22 @@ class VideoTo3DPipeline:
         target_device: str,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
+        sparse_obs: Optional[dict[int, tuple[np.ndarray, np.ndarray]]] = None,
     ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[dict[int, tuple[np.ndarray, np.ndarray]]]]:
         """Estimate SfM-aligned DA3 depths and dense multi-view init points without mutating Stage-2 poses."""
         if len(valid_idx) < 8 or len(xyz) < 16 or len(frames) == 0:
             return None, None, None
 
-        sel_frames = [frames[i] for i in valid_idx]
-        sel_poses = [poses[i] for i in valid_idx]
+        is_outdoor = str(scene_type).lower() == "outdoor"
+        da3_idx = list(valid_idx)
+        if len(valid_idx) > 48:
+            try:
+                da3_idx = select_diverse_views(frames, poses, valid_idx, max_views=48)
+            except Exception:
+                da3_idx = list(valid_idx)
+
+        sel_frames = [frames[i] for i in da3_idx]
+        sel_poses = [poses[i] for i in da3_idx]
         depths_all, masks_all = self.depth_engine.estimate_depths(
             frames=sel_frames,
             edge_thresh=edge_thresh,
@@ -101,7 +117,7 @@ class VideoTo3DPipeline:
             cancel_cb=cancel_cb,
             progress_range=(0.56, 0.62),
         )
-        if not depths_all or len(depths_all) != len(valid_idx):
+        if not depths_all or len(depths_all) != len(da3_idx):
             return None, None, None
 
         xyz_sfm = np.asarray(xyz, dtype=np.float64)
@@ -110,25 +126,52 @@ class VideoTo3DPipeline:
         cx, cy = float(k_mat[0, 2]), float(k_mat[1, 2])
 
         per_scales: list[Optional[float]] = []
-        for m_k, f_idx in enumerate(valid_idx):
-            p = poses[f_idx]
-            r_cw = np.asarray(p.r_wc, dtype=np.float64).T
-            t_cw = -r_cw @ np.asarray(p.t_wc, dtype=np.float64)
-            xyz_c = xyz_sfm @ r_cw.T + t_cw[None, :]
-            z_s = xyz_c[:, 2]
-            in_f = z_s > 0.08
-            uv_x = fx * (xyz_c[in_f, 0] / z_s[in_f]) + cx
-            uv_y = fy * (xyz_c[in_f, 1] / z_s[in_f]) + cy
-            z_s = z_s[in_f]
-            ok_proj = (uv_x >= 2) & (uv_x < w_d - 2) & (uv_y >= 2) & (uv_y < h_d - 2)
+        for m_k, f_idx in enumerate(da3_idx):
             sc_f: Optional[float] = None
-            if int(np.sum(ok_proj)) >= 18:
-                ui = np.round(uv_x[ok_proj]).astype(int)
-                vi = np.round(uv_y[ok_proj]).astype(int)
-                dm = depths_all[m_k][vi, ui]
-                mk = masks_all[m_k][vi, ui] & (dm > 0.05)
-                if int(np.sum(mk)) >= 12:
-                    sc_f = float(np.median(z_s[ok_proj][mk] / dm[mk]))
+            if sparse_obs is not None and f_idx in sparse_obs:
+                uv, z_col = sparse_obs[f_idx]
+                uv = np.asarray(uv, dtype=np.float64)
+                z_col = np.asarray(z_col, dtype=np.float64)
+                if uv.ndim == 2 and uv.shape[0] > 0 and z_col.shape[0] == uv.shape[0]:
+                    ui = np.clip(np.round(uv[:, 0]).astype(np.int64), 0, w_d - 1)
+                    vi = np.clip(np.round(uv[:, 1]).astype(np.int64), 0, h_d - 1)
+                    dm = depths_all[m_k][vi, ui]
+                    mk = (
+                        masks_all[m_k][vi, ui]
+                        & (dm > 0.05)
+                        & (z_col > 0.08)
+                    )
+                    if int(np.sum(mk)) >= 8:
+                        sc_f = float(np.median(z_col[mk] / dm[mk]))
+            if sc_f is None:
+                # Fallback: project the sparse SfM cloud, keeping the nearest
+                # point per pixel so occluded background points cannot skew scale.
+                p = poses[f_idx]
+                r_cw = np.asarray(p.r_wc, dtype=np.float64).T
+                t_cw = -r_cw @ np.asarray(p.t_wc, dtype=np.float64)
+                xyz_c = xyz_sfm @ r_cw.T + t_cw[None, :]
+                z_s = xyz_c[:, 2]
+                in_f = z_s > 0.08
+                uv_x = fx * (xyz_c[in_f, 0] / z_s[in_f]) + cx
+                uv_y = fy * (xyz_c[in_f, 1] / z_s[in_f]) + cy
+                z_s = z_s[in_f]
+                ok_proj = (
+                    (uv_x >= 2) & (uv_x < w_d - 2) & (uv_y >= 2) & (uv_y < h_d - 2)
+                )
+                if int(np.sum(ok_proj)) >= 18:
+                    ui = np.round(uv_x[ok_proj]).astype(np.int64)
+                    vi = np.round(uv_y[ok_proj]).astype(np.int64)
+                    z_proj = z_s[ok_proj]
+                    pix = vi * w_d + ui
+                    order = np.lexsort((z_proj, pix))
+                    pix_sorted = pix[order]
+                    first = np.ones(pix_sorted.shape[0], dtype=bool)
+                    first[1:] = pix_sorted[1:] != pix_sorted[:-1]
+                    keep = order[first]
+                    dm = depths_all[m_k][vi[keep], ui[keep]]
+                    mk = masks_all[m_k][vi[keep], ui[keep]] & (dm > 0.05)
+                    if int(np.sum(mk)) >= 12:
+                        sc_f = float(np.median(z_proj[keep][mk] / dm[mk]))
             per_scales.append(sc_f)
 
         valid_sc = [s for s in per_scales if s is not None]
@@ -147,7 +190,7 @@ class VideoTo3DPipeline:
             dist = np.array([k1_cal, 0.0, 0.0, 0.0], dtype=np.float64)
             k64 = np.asarray(k_mat, dtype=np.float64)
             map1, map2 = cv2.initUndistortRectifyMap(k64, dist, None, k64, (w_d, h_d), cv2.CV_32FC1)
-            for m_k in range(len(valid_idx)):
+            for m_k in range(len(da3_idx)):
                 d_lin = cv2.remap(aligned_d[m_k], map1, map2, interpolation=cv2.INTER_LINEAR)
                 d_nn = cv2.remap(aligned_d[m_k], map1, map2, interpolation=cv2.INTER_NEAREST)
                 aligned_d[m_k] = np.where(np.abs(d_lin - d_nn) < 0.06, d_lin, d_nn).astype(np.float32)
@@ -155,8 +198,8 @@ class VideoTo3DPipeline:
                     cv2.remap(aligned_m[m_k].astype(np.uint8), map1, map2, interpolation=cv2.INTER_NEAREST) > 0
                 )
 
-        sub_pick = np.linspace(0, len(valid_idx) - 1, min(32, len(valid_idx)), dtype=int).tolist()
-        sub_orig = [valid_idx[k] for k in sub_pick]
+        sub_pick = np.linspace(0, len(da3_idx) - 1, min(32, len(da3_idx)), dtype=int).tolist()
+        sub_orig = [da3_idx[k] for k in sub_pick]
         for f_idx in sub_orig:
             rgb_src = frames[f_idx].rgb
             if abs(k1_cal) > 1e-4:
@@ -188,11 +231,11 @@ class VideoTo3DPipeline:
             float(np.max(np.linalg.norm(cam_pts_valid - cam_pts_valid.mean(axis=0, keepdims=True), axis=1))) * 1.1,
         )
         z_max_dense = (
-            float(np.clip(5.0 * cam_span_r, 3.0, 14.0))
+            float(np.clip(18.0 * cam_span_r, 10.0, 35.0))
             if is_outdoor
-            else float(np.clip(5.5 * cam_span_r, 3.0, 12.0))
+            else float(np.clip(8.0 * cam_span_r, 4.0, 16.0))
         )
-        sky_dm_min = max(1.6, 2.3 * cam_span_r)
+        sky_dm_min = max(6.0, 10.0 * cam_span_r)
         erode_kern = np.ones((5, 5), dtype=np.uint8)
         rng = np.random.default_rng(7)
         for k_sub, f_idx in enumerate(sub_orig):
@@ -201,13 +244,12 @@ class VideoTo3DPipeline:
             p = poses[f_idx]
             r_wc = np.asarray(p.r_wc, dtype=np.float32)
             if is_outdoor:
-                # Filter sky/horizon boundary leaks so DA3 dense points stay on solid near/mid surfaces
                 rc_y = r_wc[1, 0] * rx + r_wc[1, 1] * ry + r_wc[1, 2]
                 im01 = rgb_for_pts[f_idx].astype(np.float32) * (1.0 / 255.0)
                 sky_like = (
-                    (rc_y < -0.02)
-                    & (im01[..., 2] >= im01[..., 0] - 0.03)
-                    & (im01.mean(axis=-1) > 0.42)
+                    (rc_y < -0.08)
+                    & (im01[..., 2] >= im01[..., 0] + 0.02)
+                    & (im01.mean(axis=-1) > 0.65)
                     & (dm > sky_dm_min)
                 )
                 mk = mk & (~sky_like)
@@ -224,14 +266,42 @@ class VideoTo3DPipeline:
             cols_list.append(rgb_for_pts[f_idx][ys_v, xs_v].astype(np.uint8))
 
         view_depths: dict[int, tuple[np.ndarray, np.ndarray]] = {
-            f_idx: (aligned_d[m_k], aligned_m[m_k]) for m_k, f_idx in enumerate(valid_idx)
+            f_idx: (aligned_d[m_k], aligned_m[m_k]) for m_k, f_idx in enumerate(da3_idx)
         }
         for k_sub, f_idx in enumerate(sub_orig):
             view_depths[f_idx] = (fused_sub[k_sub], clean_sub[k_sub])
 
         if not pts_list:
             return None, None, view_depths
-        return np.concatenate(pts_list, axis=0), np.concatenate(cols_list, axis=0), view_depths
+        dense_xyz = np.concatenate(pts_list, axis=0)
+        dense_rgb = np.concatenate(cols_list, axis=0)
+
+        # Voxel-deduplicate overlapping views: raw concatenation stacks points
+        # sub-millimetre apart, corrupting knn scale initialisation.
+        voxel_size = max(0.003, 0.004 * float(cam_span_r))
+        keys = np.floor(dense_xyz.astype(np.float64) / voxel_size).astype(np.int64)
+        uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+        counts = np.bincount(inv).astype(np.float64)
+        n_uniq = uniq.shape[0]
+        dense_xyz = np.stack(
+            [
+                np.bincount(inv, weights=dense_xyz[:, d], minlength=n_uniq) / counts
+                for d in range(3)
+            ],
+            axis=-1,
+        ).astype(np.float32)
+        dense_rgb = np.stack(
+            [
+                np.bincount(inv, weights=dense_rgb[:, d], minlength=n_uniq) / counts
+                for d in range(3)
+            ],
+            axis=-1,
+        )
+        dense_rgb = np.clip(np.round(dense_rgb), 0, 255).astype(np.uint8)
+        if n_uniq > 65_000:
+            sel = np.linspace(0, n_uniq - 1, 65_000, dtype=np.int64)
+            dense_xyz, dense_rgb = dense_xyz[sel], dense_rgb[sel]
+        return dense_xyz, dense_rgb, view_depths
 
     def run(
         self,
@@ -253,32 +323,166 @@ class VideoTo3DPipeline:
 
         # Stage 1: Keyframe scan & motion scoring (0.00 -> 0.28)
         _check_cancel()
+        use_cache = bool(getattr(cfg, "use_cache", True))
+        recon_mode_norm = str(getattr(cfg, "recon_mode", "tsdf")).strip().lower()
         highres_max_dim = 0
-        if str(getattr(cfg, "recon_mode", "tsdf")).strip().lower() == "3dgs":
+        if recon_mode_norm == "3dgs":
             from src.gsplat_engine import resolve_gsplat_preset
 
-            highres_max_dim = resolve_gsplat_preset(cfg.preset_name).max_dim
+            gs_preset = resolve_gsplat_preset(cfg.preset_name)
+            highres_max_dim = int(getattr(cfg, "gs_max_dim", 0) or gs_preset.max_dim)
+        elif use_cache:
+            highres_max_dim = 2048
 
-        video_data = extract_keyframes(
-            video_path=video_path,
-            max_frames=cfg.max_frames,
-            max_dim=cfg.max_dim,
-            start_sec=cfg.start_sec,
-            end_sec=cfg.end_sec,
-            highres_max_dim=highres_max_dim,
-            progress_cb=progress_cb,
-            cancel_cb=cancel_cb,
-        )
+        cache = None
+        s1_key = ""
+        video_data = None
+        if use_cache:
+            from src.stage_cache import (
+                StageCache,
+                stage1_cache_key,
+                stage2_cache_key,
+                stage3_cache_key,
+                video_fingerprint,
+            )
+
+            cache = StageCache(cfg.out_dir)
+            vid_hash = video_fingerprint(video_path)
+            s1_key = stage1_cache_key(
+                vid_hash,
+                cfg.start_sec,
+                cfg.end_sec if cfg.end_sec > 0 else None,
+                cfg.max_frames,
+                cfg.max_dim,
+                highres_max_dim,
+            )
+            s1_hit = cache.load_stage1(s1_key)
+            if s1_hit is not None:
+                work_rgb = s1_hit["work_rgb"]
+                hr_mm = s1_hit["highres_memmap"]
+                frames_list = [
+                    VideoFrame(
+                        index=int(s1_hit["indices"][i]),
+                        timestamp=float(s1_hit["timestamps"][i]),
+                        rgb=work_rgb[i],
+                        sharpness=float(s1_hit["sharpness"][i]),
+                        highres_rgb=None,
+                        highres_memmap_ref=(hr_mm, i) if hr_mm is not None else None,
+                    )
+                    for i in range(len(work_rgb))
+                ]
+                video_data = VideoData(
+                    path=Path(video_path),
+                    fps=s1_hit["fps"],
+                    total_frames=len(frames_list),
+                    duration=float(s1_hit["timestamps"][-1]) if len(frames_list) > 0 else 0.0,
+                    orig_size=(s1_hit["orig_w"], s1_hit["orig_h"]),
+                    frames=frames_list,
+                )
+                if progress_cb:
+                    progress_cb(0.28, "Stage 1: Loaded keyframes from cache")
+
+        if video_data is None:
+            video_data = extract_keyframes(
+                video_path=video_path,
+                max_frames=cfg.max_frames,
+                max_dim=cfg.max_dim,
+                start_sec=cfg.start_sec,
+                end_sec=cfg.end_sec,
+                highres_max_dim=highres_max_dim,
+                progress_cb=progress_cb,
+                cancel_cb=cancel_cb,
+            )
+            if cache is not None and len(video_data.frames) > 0:
+                work_rgb = np.stack([f.rgb for f in video_data.frames], axis=0)
+                indices = np.array([f.index for f in video_data.frames], dtype=np.int64)
+                timestamps = np.array([f.timestamp for f in video_data.frames], dtype=np.float64)
+                sharpness = np.array([f.sharpness for f in video_data.frames], dtype=np.float32)
+                cache.save_stage1(
+                    s1_key,
+                    work_rgb,
+                    indices,
+                    timestamps,
+                    sharpness,
+                    video_data.orig_size[0],
+                    video_data.orig_size[1],
+                    video_data.fps,
+                )
+                if video_data.frames[0].highres_rgb is not None:
+                    hr0 = video_data.frames[0].highres_rgb
+                    mm_w = cache.create_highres_memmap(
+                        s1_key, (len(video_data.frames), hr0.shape[0], hr0.shape[1], 3)
+                    )
+                    for i, fr in enumerate(video_data.frames):
+                        if fr.highres_rgb is not None and fr.highres_rgb.shape == hr0.shape:
+                            mm_w[i] = fr.highres_rgb
+                            fr.highres_rgb = None
+                    mm_w.flush()
+                    del mm_w
+                    mm_r = cache.open_highres_memmap(s1_key)
+                    if mm_r is not None:
+                        for i, fr in enumerate(video_data.frames):
+                            fr.highres_memmap_ref = (mm_r, i)
 
         # Stage 2: SfM & Chained 3D-PnP Pose Estimation (0.28 -> 0.56)
         _check_cancel()
-        ok, k_mat, k1_cal, poses, sparse_obs, _, anchor_valid_indices = estimate_sfm_poses(
-            frames=video_data.frames,
-            device=target_device,
-            max_anchors=cfg.max_anchors,
-            progress_cb=progress_cb,
-            cancel_cb=cancel_cb,
-        )
+        sfm_features = str(getattr(cfg, "sfm_features", "auto"))
+        s2_hit = None
+        s2_key = ""
+        if cache is not None:
+            s2_key = stage2_cache_key(s1_key, cfg.max_anchors, sfm_features)
+            s2_hit = cache.load_stage2(s2_key)
+
+        if s2_hit is not None:
+            ok = s2_hit["ok"]
+            k_mat = s2_hit["k_mat"]
+            k1_cal = s2_hit["k1_cal"]
+            poses = s2_hit["poses"]
+            sparse_obs = s2_hit["sparse_obs"]
+            anchor_valid_indices = s2_hit["anchor_valid_indices"]
+            import src.pose_tracker as _pt
+
+            if isinstance(s2_hit["sparse_points"], dict):
+                _pt.LAST_STAGE2_SPARSE_POINTS.clear()
+                _pt.LAST_STAGE2_SPARSE_POINTS.update(s2_hit["sparse_points"])
+            if progress_cb:
+                progress_cb(0.56, "Stage 2: Loaded SfM poses from cache")
+        else:
+            ok, k_mat, k1_cal, poses, sparse_obs, _, anchor_valid_indices = estimate_sfm_poses(
+                frames=video_data.frames,
+                device=target_device,
+                max_anchors=cfg.max_anchors,
+                feature_backend=sfm_features,
+                progress_cb=progress_cb,
+                cancel_cb=cancel_cb,
+            )
+            if cache is not None:
+                import src.pose_tracker as _pt
+
+                cache.save_stage2(
+                    s2_key,
+                    ok,
+                    k_mat,
+                    k1_cal,
+                    poses,
+                    sparse_obs,
+                    getattr(_pt, "LAST_STAGE2_SPARSE_POINTS", None),
+                    anchor_valid_indices,
+                )
+
+        if recon_mode_norm == "3dgs" and ok:
+            from src.stage_cache import export_colmap_sparse_txt
+            import src.pose_tracker as _pt
+
+            h_w, w_w = video_data.frames[0].rgb.shape[:2]
+            export_colmap_sparse_txt(
+                Path(cfg.out_dir),
+                k_mat,
+                poses,
+                w_w,
+                h_w,
+                getattr(_pt, "LAST_STAGE2_SPARSE_POINTS", None),
+            )
 
         _check_cancel()
         if str(getattr(cfg, "recon_mode", "tsdf")).strip().lower() == "3dgs":
@@ -309,19 +513,42 @@ class VideoTo3DPipeline:
             view_depths: Optional[dict[int, tuple[np.ndarray, np.ndarray]]] = None
             valid_idx = [i for i, p in enumerate(poses) if p.valid]
             if len(valid_idx) >= 8 and len(xyz) >= 16:
-                dense_xyz, dense_rgb, view_depths = self._build_3dgs_depth_priors(
-                    frames=video_data.frames,
-                    valid_idx=valid_idx,
-                    poses=poses,
-                    k_mat=k_mat,
-                    k1_cal=k1_cal,
-                    xyz=xyz,
-                    edge_thresh=cfg.edge_thresh,
-                    scene_type=cfg.scene_type,
-                    target_device=target_device,
-                    progress_cb=progress_cb,
-                    cancel_cb=cancel_cb,
-                )
+                s3_gs_hit = None
+                s3_gs_key = ""
+                if cache is not None:
+                    s3_gs_key = stage3_cache_key(s2_key, "3dgs_base", cfg.scene_type, cfg.edge_thresh)
+                    s3_gs_hit = cache.load_stage3_3dgs(s3_gs_key)
+                if s3_gs_hit is not None:
+                    dense_xyz = s3_gs_hit["dense_xyz"]
+                    dense_rgb = s3_gs_hit["dense_rgb"]
+                    vd_list = s3_gs_hit["view_depths"]
+                    vd_idx = s3_gs_hit.get("vd_indices")
+                    if vd_list is not None and vd_idx is not None and len(vd_list) == len(vd_idx):
+                        view_depths = {int(k): v for k, v in zip(vd_idx, vd_list)}
+                    elif vd_list is not None and len(vd_list) == len(valid_idx):
+                        view_depths = {idx: vd_list[k] for k, idx in enumerate(valid_idx)}
+                    if progress_cb:
+                        progress_cb(0.65, "Stage 3: Loaded 3DGS depth priors from cache")
+                else:
+                    dense_xyz, dense_rgb, view_depths = self._build_3dgs_depth_priors(
+                        frames=video_data.frames,
+                        valid_idx=valid_idx,
+                        poses=poses,
+                        k_mat=k_mat,
+                        k1_cal=k1_cal,
+                        xyz=xyz,
+                        edge_thresh=cfg.edge_thresh,
+                        scene_type=cfg.scene_type,
+                        target_device=target_device,
+                        progress_cb=progress_cb,
+                        cancel_cb=cancel_cb,
+                        sparse_obs=sparse_obs,
+                    )
+                    if cache is not None:
+                        vd_items = sorted(view_depths.items()) if view_depths else []
+                        vd_vals = [v for _, v in vd_items] if vd_items else None
+                        vd_keys = [int(k) for k, _ in vd_items] if vd_items else None
+                        cache.save_stage3_3dgs(s3_gs_key, dense_xyz, dense_rgb, vd_vals, vd_indices=vd_keys)
             _check_cancel()
 
             self.depth_engine.offload_to_cpu()
@@ -338,28 +565,35 @@ class VideoTo3DPipeline:
                     t_norm = max(0.0, min(1.0, (frac - 0.20) / 0.78))
                     progress_cb(0.67 + 0.29 * t_norm, msg)
 
+            eff_max_dim = int(getattr(cfg, "gs_max_dim", 0) or gs_cfg.max_dim)
             views = load_training_views_pyav(
                 video_path=video_data.path,
                 frames=video_data.frames,
                 poses=poses,
                 k_mat=k_mat,
                 k1_cal=k1_cal,
-                max_dim=gs_cfg.max_dim,
+                max_dim=eff_max_dim,
                 progress_cb=_load_prog,
                 cancel_cb=cancel_cb,
             )
             _check_cancel()
 
+            eff_steps = int(getattr(cfg, "gs_steps", 0) or gs_cfg.steps)
+            eff_cap_max = int(getattr(cfg, "gs_cap_max", 0) or gs_cfg.cap_max)
+            eff_sh_deg = int(getattr(cfg, "gs_sh_degree", -1))
+            if eff_sh_deg < 0:
+                eff_sh_deg = gs_cfg.sh_degree
             splat_scene = train_3dgs_scene(
                 views=views,
                 xyz=xyz,
                 rgb=rgb,
                 poses=poses,
-                steps=gs_cfg.steps,
+                steps=eff_steps,
                 warmup_steps=gs_cfg.warmup_steps,
                 mid_res_steps=gs_cfg.mid_res_steps,
-                cap_max=gs_cfg.cap_max,
-                sh_degree=gs_cfg.sh_degree,
+                cap_max=eff_cap_max,
+                sh_degree=eff_sh_deg,
+                refine_poses=bool(getattr(cfg, "refine_poses", True)),
                 refine_start_iter=gs_cfg.refine_start_iter,
                 refine_stop_iter=gs_cfg.refine_stop_iter,
                 refine_every=gs_cfg.refine_every,
@@ -411,7 +645,11 @@ class VideoTo3DPipeline:
 
         # Stage 3: Depth Estimation & Consensus Alignment (0.56 -> 0.76)
         if ok:
-            if len(anchor_valid_indices) >= 24:
+            if len(anchor_valid_indices) > 180:
+                fuse_indices = select_diverse_views(
+                    video_data.frames, poses, list(anchor_valid_indices), max_views=180
+                )
+            elif len(anchor_valid_indices) >= 24:
                 fuse_indices = list(anchor_valid_indices)
             else:
                 valid_indices = [i for i, p in enumerate(poses) if p.valid] or [0]
@@ -419,17 +657,36 @@ class VideoTo3DPipeline:
 
             selected_frames = [video_data.frames[i] for i in fuse_indices]
             selected_poses = [poses[i] for i in fuse_indices]
-            depths_sub, masks_sub = self.depth_engine.estimate_depths(
-                frames=selected_frames,
-                edge_thresh=cfg.edge_thresh,
-                model_size=cfg.depth_model,
-                scene_type=cfg.scene_type,
-                poses=selected_poses,
-                intrinsics=k_mat,
-                progress_cb=progress_cb,
-                cancel_cb=cancel_cb,
-                progress_range=(0.56, 0.68),
-            )
+            s3_hit = None
+            s3_key = ""
+            if cache is not None:
+                s3_key = stage3_cache_key(s2_key, cfg.depth_model, cfg.scene_type, cfg.edge_thresh)
+                s3_hit = cache.load_stage3(s3_key)
+            if s3_hit is not None and len(s3_hit["depths"]) == len(selected_frames):
+                depths_sub = list(s3_hit["depths"])
+                masks_sub = list(s3_hit["masks"])
+                self.depth_engine.last_used_da3 = s3_hit["last_used_da3"]
+                if progress_cb:
+                    progress_cb(0.68, "Stage 3: Loaded depth maps from cache")
+            else:
+                depths_sub, masks_sub = self.depth_engine.estimate_depths(
+                    frames=selected_frames,
+                    edge_thresh=cfg.edge_thresh,
+                    model_size=cfg.depth_model,
+                    scene_type=cfg.scene_type,
+                    poses=selected_poses,
+                    intrinsics=k_mat,
+                    progress_cb=progress_cb,
+                    cancel_cb=cancel_cb,
+                    progress_range=(0.56, 0.68),
+                )
+                if cache is not None and len(depths_sub) > 0:
+                    cache.save_stage3(
+                        s3_key,
+                        np.stack(depths_sub, axis=0),
+                        np.stack(masks_sub, axis=0),
+                        bool(getattr(self.depth_engine, "last_used_da3", False)),
+                    )
 
             _check_cancel()
             aligned_depths, aligned_masks, keep_indices = align_selected_depths(

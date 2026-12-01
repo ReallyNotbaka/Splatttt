@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -16,10 +18,57 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.pose_tracker import CameraPose
-from src.video_ingest import VideoFrame, _iter_grid_nvdec, _open_pyav_video
+from src.video_ingest import (
+    VideoFrame,
+    _apply_rot,
+    _detect_pyav_rotation_code,
+    _iter_grid_nvdec,
+    _open_pyav_video,
+)
 
 _SH_C0 = 0.28209479177387814
 _SSIM_KERNEL_CACHE: Dict[Tuple[int, torch.dtype, torch.device], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+try:
+    from fused_ssim import fused_ssim as _FUSED_SSIM_FN
+except Exception:
+    _FUSED_SSIM_FN = None
+
+
+def _apply_pose_delta(
+    viewmat_1x4x4: torch.Tensor,
+    drot_3: torch.Tensor,
+    dtrans_3: torch.Tensor,
+) -> torch.Tensor:
+    """Apply small SE(3) left-perturbation (Rodrigues axis-angle + translation) to a 1x4x4 viewmat."""
+    theta2 = (drot_3 * drot_3).sum()
+    small = theta2 < 1e-6
+    safe_t2 = torch.where(small, torch.ones_like(theta2), theta2)
+    theta = torch.sqrt(safe_t2)
+    a = torch.where(small, 1.0 - theta2 / 6.0, torch.sin(theta) / theta)
+    b = torch.where(small, 0.5 - theta2 / 24.0, (1.0 - torch.cos(theta)) / safe_t2)
+
+    wx, wy, wz = drot_3[0], drot_3[1], drot_3[2]
+    zero = torch.zeros_like(wx)
+    K = torch.stack(
+        [
+            torch.stack([zero, -wz, wy]),
+            torch.stack([wz, zero, -wx]),
+            torch.stack([-wy, wx, zero]),
+        ]
+    )
+    eye3 = torch.eye(3, dtype=viewmat_1x4x4.dtype, device=viewmat_1x4x4.device)
+    R_delta = eye3 + a * K + b * (K @ K)
+
+    R_cw = viewmat_1x4x4[0, :3, :3]
+    t_cw = viewmat_1x4x4[0, :3, 3]
+    R_new = R_delta @ R_cw
+    t_new = R_delta @ t_cw + dtrans_3
+
+    out = viewmat_1x4x4.clone()
+    out[0, :3, :3] = R_new
+    out[0, :3, 3] = t_new
+    return out
 
 
 def is_gsplat_available() -> bool:
@@ -299,6 +348,8 @@ def _decode_targets_pyav_cpu(
         frame_iter = None
         last_sec: Optional[float] = None
         gop_samples: List[float] = []
+        rot_code: Optional[int] = None
+        rot_checked = False
 
         for f_target in target_frames:
             if cancel_cb and cancel_cb():
@@ -335,8 +386,15 @@ def _decode_targets_pyav_cpu(
                     break
 
             if got is None:
-                return {}
-            decoded[f_target] = np.ascontiguousarray(got.to_ndarray(format="bgr24"), dtype=np.uint8)
+                return decoded
+            bgr = np.ascontiguousarray(got.to_ndarray(format="bgr24"), dtype=np.uint8)
+            if not rot_checked:
+                try:
+                    rot_code = _detect_pyav_rotation_code(video_path, stream, bgr)
+                except Exception:
+                    rot_code = None
+                rot_checked = True
+            decoded[f_target] = _apply_rot(bgr, rot_code)
             last_sec = float(got.time) if got.time is not None else target_sec
         return decoded
     except RuntimeError as exc:
@@ -426,9 +484,14 @@ def load_training_views_pyav(
     k_scaled[1, 1] *= sy
     k_scaled[1, 2] *= sy
 
+    def _get_hr(fr):
+        if hasattr(fr, "get_highres_rgb"):
+            return fr.get_highres_rgb()
+        return getattr(fr, "highres_rgb", None)
+
     has_cached_hr = all(
-        getattr(frames[i], "highres_rgb", None) is not None
-        and frames[i].highres_rgb.shape == (out_h, out_w, 3)
+        (_hr := _get_hr(frames[i])) is not None
+        and _hr.shape == (out_h, out_w, 3)
         for i in valid_indices
     )
 
@@ -459,8 +522,15 @@ def load_training_views_pyav(
         except Exception:
             decoded_bgr.clear()
 
-        if not nv_stats["completed"] or len(decoded_bgr) < len(target_video_indices):
-            decoded_bgr = _decode_targets_pyav_cpu(path, target_video_indices, fps, cancel_cb)
+        if len(decoded_bgr) < len(target_video_indices):
+            missing = [f for f in target_video_indices if f not in decoded_bgr]
+            try:
+                decoded_bgr.update(
+                    _decode_targets_pyav_cpu(path, missing, fps, cancel_cb)
+                )
+            except RuntimeError as exc:
+                if (cancel_cb and cancel_cb()) or "cancelled" in str(exc).lower():
+                    raise
         if len(decoded_bgr) < len(target_video_indices):
             missing = [f for f in target_video_indices if f not in decoded_bgr]
             decoded_bgr.update(_decode_targets_opencv(path, missing, cancel_cb))
@@ -481,7 +551,7 @@ def load_training_views_pyav(
 
     for i in valid_indices:
         if has_cached_hr:
-            rgb = frames[i].highres_rgb
+            rgb = _get_hr(frames[i])
         else:
             v_idx = int(frames[i].index)
             bgr = decoded_bgr.get(v_idx)
@@ -566,7 +636,13 @@ def init_gaussians_from_sfm(
     else:
         knn_dist = np.array([0.05], dtype=np.float64)
 
-    clamped_dist = np.clip(knn_dist, 1e-4, 0.5).astype(np.float32)
+    scene_scale_init = float(compute_scene_scale(poses))
+    max_init_scale = (
+        max(1.5, 3.0 * scene_scale_init)
+        if str(scene_type).strip().lower() == "outdoor"
+        else max(0.5, 0.5 * scene_scale_init)
+    )
+    clamped_dist = np.clip(knn_dist, 1e-4, max_init_scale).astype(np.float32)
     log_scales = np.repeat(np.log(clamped_dist)[:, None], 3, axis=1)
 
     sh_dc = ((rgb_np.astype(np.float32) / 255.0) - 0.5) / _SH_C0
@@ -575,8 +651,12 @@ def init_gaussians_from_sfm(
     quats = np.zeros((m_pts, 4), dtype=np.float32)
     quats[:, 0] = 1.0
 
-    # logit(0.5) == 0.0
-    opacities = np.zeros((m_pts,), dtype=np.float32)
+    # logit(0.5) == 0.0; dense seeds start at 0.15 alpha so they do not
+    # immediately occlude the true surface behind noisy depth points.
+    if m_pts >= 1000:
+        opacities = np.full((m_pts,), math.log(0.15 / 0.85), dtype=np.float32)
+    else:
+        opacities = np.zeros((m_pts,), dtype=np.float32)
 
     params: Dict[str, torch.nn.Parameter] = {
         "means": torch.nn.Parameter(torch.from_numpy(xyz_np).to(device=device, dtype=torch.float32)),
@@ -712,6 +792,7 @@ def train_3dgs_scene(
     mid_res_steps: int = 0,
     cap_max: int = 400_000,
     sh_degree: int = 3,
+    refine_poses: bool = False,
     refine_start_iter: int = 400,
     refine_stop_iter: int = 4000,
     refine_every: int = 100,
@@ -745,7 +826,7 @@ def train_3dgs_scene(
     from gsplat import rasterization
     from gsplat.optimizers import SelectiveAdam
     from gsplat.strategy import DefaultStrategy
-    from gsplat.strategy.ops import reset_opa
+    from gsplat.strategy.ops import remove
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -763,6 +844,7 @@ def train_3dgs_scene(
         pose_ref: Sequence[CameraPose] | np.ndarray = poses if poses is not None else views.c2ws
         cam_centers_np = views.c2ws[:, :3, 3].astype(np.float32)
 
+        is_outdoor = str(scene_type).strip().lower() == "outdoor"
         xyz_init = np.asarray(xyz, dtype=np.float32)
         rgb_init = np.asarray(rgb, dtype=np.uint8)
         if dense_xyz is not None and dense_rgb is not None and len(dense_xyz) > 0:
@@ -772,8 +854,20 @@ def train_3dgs_scene(
                 if int(np.sum(sfm_keep)) >= 16:
                     xyz_init = xyz_init[sfm_keep]
                     rgb_init = rgb_init[sfm_keep]
-            xyz_init = np.concatenate([xyz_init, np.asarray(dense_xyz, dtype=np.float32)], axis=0)
-            rgb_init = np.concatenate([rgb_init, np.asarray(dense_rgb, dtype=np.uint8)], axis=0)
+            d_xyz_arr = np.asarray(dense_xyz, dtype=np.float32)
+            d_rgb_arr = np.asarray(dense_rgb, dtype=np.uint8)
+            if is_outdoor and is_full_run and len(cam_centers_np) > 0:
+                cam_cent_init = np.mean(cam_centers_np, axis=0)
+                ss_init = compute_scene_scale(pose_ref)
+                fg_d_mask = (
+                    np.linalg.norm(d_xyz_arr - cam_cent_init[None, :], axis=1)
+                    < (2.5 * float(ss_init))
+                )
+                if int(np.sum(fg_d_mask)) >= 500:
+                    d_xyz_arr = d_xyz_arr[fg_d_mask]
+                    d_rgb_arr = d_rgb_arr[fg_d_mask]
+            xyz_init = np.concatenate([xyz_init, d_xyz_arr], axis=0)
+            rgb_init = np.concatenate([rgb_init, d_rgb_arr], axis=0)
 
         params, scene_scale = init_gaussians_from_sfm(
             xyz=xyz_init,
@@ -792,9 +886,21 @@ def train_3dgs_scene(
             else max(0.05, 0.06 * float(scene_scale))
         )
         min_log_scale = math.log(max(1e-4, 1e-4 * inv_scale))
+        max_log_scale = (
+            math.log(
+                max(2.0, 3.5 * float(scene_scale))
+                if is_outdoor
+                else max(0.45, 0.70 * float(scene_scale))
+            )
+            if is_full_run
+            else None
+        )
+        eff_reset_every = (
+            max(int(reset_every), 2500) if (is_full_run and is_outdoor) else int(reset_every)
+        )
         pause_refine = (
-            max(200, min(max(1, int(reset_every) - 200), num_views + 30))
-            if (is_full_run and int(steps) >= 600 and int(reset_every) > 250)
+            max(200, min(max(1, eff_reset_every - 200), int(num_views * 2.5)))
+            if (is_full_run and int(steps) >= 600 and eff_reset_every > 250)
             else 0
         )
 
@@ -815,16 +921,17 @@ def train_3dgs_scene(
         for name, opt in optimizers.items():
             opt.param_groups[0]["lr"] = lr_map[name]
 
+        eff_grow_grad2d = 0.0005 if is_full_run else 0.0008
         strategy = DefaultStrategy(
             prune_opa=float(min_opacity),
-            grow_grad2d=0.0008,
+            grow_grad2d=eff_grow_grad2d,
             grow_scale3d=0.01,
-            prune_scale3d=0.15,
+            prune_scale3d=2.5 if is_outdoor else 0.45,
             refine_scale2d_stop_iter=0 if is_full_run else 4000,
             refine_start_iter=int(refine_start_iter),
             refine_stop_iter=int(refine_stop_iter),
             refine_every=int(refine_every),
-            reset_every=int(reset_every),
+            reset_every=eff_reset_every,
             pause_refine_after_reset=pause_refine,
             absgrad=True,
             revised_opacity=True,
@@ -832,17 +939,14 @@ def train_3dgs_scene(
         )
         strategy.check_sanity(params, optimizers)
         strategy_state = strategy.initialize_state(scene_scale=scene_scale)
+        base_grow_grad2d = getattr(strategy, "grow_grad2d", None)
 
         viewmats_gpu = torch.from_numpy(views.viewmats).to(device=device, dtype=torch.float32)
         c2ws_gpu = torch.from_numpy(views.c2ws).to(device=device, dtype=torch.float32)
         cam_centers_gpu = torch.from_numpy(cam_centers_np).to(device=device)
         k_gpu = torch.from_numpy(views.K).unsqueeze(0).to(device=device, dtype=torch.float32)
 
-        use_sky = (
-            (str(scene_type).lower() == "outdoor" and is_full_run)
-            if use_sky_dome is None
-            else bool(use_sky_dome)
-        )
+        use_sky = False if use_sky_dome is None else bool(use_sky_dome)
         sky_dome = _SkyGridDome(device=device) if use_sky else None
         sky_opt: Optional[torch.optim.Optimizer] = (
             torch.optim.Adam(sky_dome.parameters(), lr=3e-2) if sky_dome is not None else None
@@ -862,10 +966,17 @@ def train_3dgs_scene(
         if eff_warmup > 0:
             half_w = max(2, (width // 2) - ((width // 2) % 2))
             half_h = max(2, (height // 2) - ((height // 2) % 2))
-            half_images = [
-                np.ascontiguousarray(cv2.resize(img, (half_w, half_h), interpolation=cv2.INTER_AREA))
-                for img in views.images
-            ]
+            with ThreadPoolExecutor(
+                max_workers=min(8, os.cpu_count() or 4)
+            ) as resize_pool:
+                half_images = list(
+                    resize_pool.map(
+                        lambda img: np.ascontiguousarray(
+                            cv2.resize(img, (half_w, half_h), interpolation=cv2.INTER_AREA)
+                        ),
+                        views.images,
+                    )
+                )
             k_half_gpu = k_gpu.clone()
             k_half_gpu[:, 0, 0] *= float(half_w) / float(width)
             k_half_gpu[:, 0, 2] *= float(half_w) / float(width)
@@ -879,10 +990,17 @@ def train_3dgs_scene(
         if eff_mid > 0:
             mid_w = max(2, int(round(width * 0.75)) - (int(round(width * 0.75)) % 2))
             mid_h = max(2, int(round(height * 0.75)) - (int(round(height * 0.75)) % 2))
-            mid_images = [
-                np.ascontiguousarray(cv2.resize(img, (mid_w, mid_h), interpolation=cv2.INTER_AREA))
-                for img in views.images
-            ]
+            with ThreadPoolExecutor(
+                max_workers=min(8, os.cpu_count() or 4)
+            ) as resize_pool:
+                mid_images = list(
+                    resize_pool.map(
+                        lambda img: np.ascontiguousarray(
+                            cv2.resize(img, (mid_w, mid_h), interpolation=cv2.INTER_AREA)
+                        ),
+                        views.images,
+                    )
+                )
             k_mid_gpu = k_gpu.clone()
             k_mid_gpu[:, 0, 0] *= float(mid_w) / float(width)
             k_mid_gpu[:, 0, 2] *= float(mid_w) / float(width)
@@ -894,7 +1012,7 @@ def train_3dgs_scene(
             k_mid_gpu = k_gpu
 
         full_bytes = num_views * height * width * 3
-        use_gpu_views = is_cuda and full_bytes <= 1_000_000_000
+        use_gpu_views = is_cuda and full_bytes <= 512_000_000
         if use_gpu_views:
             half_imgs_gpu = (
                 torch.from_numpy(np.stack(half_images, axis=0)).to(
@@ -932,11 +1050,12 @@ def train_3dgs_scene(
                 else pin_full
             )
 
-        need_stage_masks = is_full_run or (sky_dome is not None) or bool(view_depths)
+        use_depth_prior = bool(view_depths) and (not is_outdoor)
+        need_stage_masks = ((not is_outdoor) and is_full_run) or (sky_dome is not None) or use_depth_prior
         if need_stage_masks:
             uv_all, rup_all = _SkyGridDome.compute_view_uv_and_up(c2ws_gpu, k_gpu[0], width, height, gw=24, gh=16)
             dd_tensors: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-            if view_depths:
+            if view_depths and (use_depth_prior or sky_dome is not None):
                 for v_local, orig_idx in enumerate(views.frame_indices):
                     if int(orig_idx) in view_depths:
                         dm_np, mk_np = view_depths[int(orig_idx)]
@@ -964,7 +1083,7 @@ def train_3dgs_scene(
                         gt = imgs_gpu_cur[vi].float() * (1.0 / 255.0)
                     else:
                         gt = torch.from_numpy(imgs_cpu_cur[vi]).to(device=device, dtype=torch.float32) * (1.0 / 255.0)
-                    if (cw, ch) != (mw, mh):
+                    if (gt.shape[1], gt.shape[0]) != (mw, mh):
                         gt = F.interpolate(
                             gt.permute(2, 0, 1).unsqueeze(0), size=(mh, mw), mode="area"
                         )[0].permute(1, 2, 0)
@@ -986,22 +1105,23 @@ def train_3dgs_scene(
                             > 0.5
                         )
                         if sky_dome is not None:
-                            sky_depth_min = max(2.0, 3.2 * float(scene_scale))
-                            sky_halo_depth = max(1.6, 2.3 * float(scene_scale))
+                            sky_depth_min = max(6.0, 10.0 * float(scene_scale))
+                            sky_halo_depth = max(4.5, 8.0 * float(scene_scale))
+                            sky_blue_tint = gt[..., 2] >= (gt[..., 0] + 0.01)
                             high_sky_halo = (
-                                (ru > 0.10)
-                                & (gt_g > 0.86)
+                                (ru > 0.14)
+                                & (gt_g > 0.88)
                                 & gt_bgr
                                 & (dm_r > sky_halo_depth)
-                                & (grad < 0.14)
+                                & smooth
                             )
                             s_m = (
                                 (~mk_r)
-                                & (ru > 0.03)
+                                & (ru > 0.10)
                                 & (dm_r > sky_depth_min)
-                                & gt_bgr
-                                & (gt_g > 0.42)
-                                & (smooth | ((ru > 0.14) & (gt_g > 0.78) & (grad < 0.16)))
+                                & sky_blue_tint
+                                & (gt_g > 0.65)
+                                & smooth
                             ) | high_sky_halo
                         else:
                             s_m = torch.zeros((mh, mw), dtype=torch.bool, device=device)
@@ -1010,24 +1130,18 @@ def train_3dgs_scene(
                             mk_s[vi] = mk_r & smooth
                     else:
                         if sky_dome is not None:
-                            s_m = (ru > 0.12) & gt_bgr & smooth & (gt_g > 0.90)
+                            s_m = (ru > 0.14) & gt_bgr & smooth & (gt_g > 0.88)
                         else:
                             s_m = torch.zeros((mh, mw), dtype=torch.bool, device=device)
                     sky_masks.append(s_m)
                 return sky_masks, disp_gt_s, mk_s
 
-            if eff_warmup > 0:
-                sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                    half_w, half_h, half_imgs_gpu, half_images, need_depth_loss=True
-                )
-            elif eff_mid > 0:
-                sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                    mid_w, mid_h, mid_imgs_gpu, mid_images, need_depth_loss=True
-                )
-            else:
-                sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                    width, height, full_imgs_gpu, views.images, need_depth_loss=True
-                )
+            # Depth-textured stage masks are built once at the shared 640x360
+            # clamp; resolution transitions only clear depth targets.
+            stage_mw, stage_mh = min(width, 640), min(height, 360)
+            sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
+                stage_mw, stage_mh, None, views.images, need_depth_loss=use_depth_prior
+            )
         else:
             uv_all = rup_all = None
             dd_tensors = {}
@@ -1057,13 +1171,35 @@ def train_3dgs_scene(
         cam_exp_gain: Optional[torch.Tensor] = None
         cam_exp_bias: Optional[torch.Tensor] = None
         exp_opt: Optional[torch.optim.Optimizer] = None
+        cam_drot: Optional[torch.Tensor] = None
+        cam_dtrans: Optional[torch.Tensor] = None
+        pose_opt: Optional[torch.optim.Optimizer] = None
         if is_full_run:
             cam_exp_gain = torch.zeros((num_views, 3), dtype=torch.float32, device=device, requires_grad=True)
             cam_exp_bias = torch.zeros((num_views, 3), dtype=torch.float32, device=device, requires_grad=True)
-            exp_opt = torch.optim.Adam([cam_exp_gain, cam_exp_bias], lr=1.5e-3)
+            exp_opt = SelectiveAdam(
+                [
+                    {"params": [cam_exp_gain], "lr": 1.5e-3},
+                    {"params": [cam_exp_bias], "lr": 1.5e-3},
+                ],
+                eps=1e-15,
+                betas=(0.9, 0.999),
+            )
+            if refine_poses:
+                cam_drot = torch.zeros((num_views, 3), dtype=torch.float32, device=device, requires_grad=True)
+                cam_dtrans = torch.zeros((num_views, 3), dtype=torch.float32, device=device, requires_grad=True)
+                pose_opt = SelectiveAdam(
+                    [
+                        {"params": [cam_drot], "lr": 1e-4},
+                        {"params": [cam_dtrans], "lr": 1e-4},
+                    ],
+                    eps=1e-15,
+                    betas=(0.9, 0.999),
+                )
 
         if is_cuda:
             torch.cuda.reset_peak_memory_stats(device)
+        view_vis_buf = torch.zeros(num_views, dtype=torch.bool, device=device)
 
         order = rng.permutation(train_view_pool)
         order_pos = 0
@@ -1074,16 +1210,21 @@ def train_3dgs_scene(
         inv_255 = 1.0 / 255.0
         gt_ssim_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         gt_ssim_cache_bytes = 0
-        gt_ssim_max_bytes = 600 * 1024 * 1024
+        gt_ssim_max_bytes = 256 * 1024 * 1024
         seen_steps: Optional[torch.Tensor] = None
         max_aniso_log = math.log(12.0)
         preview_interval = max(250, int(steps) // 10)
         preview_view_idx = min(num_views - 1, num_views // 2)
+        sh_interval = max(400, min(1000, int(steps) // max(1, int(sh_degree) + 2)))
         t0 = time.perf_counter()
 
         for step in range(int(steps)):
             if step % 25 == 0 and cancel_cb and cancel_cb():
                 raise RuntimeError("build cancelled by user")
+            if need_stage_masks and step == eff_warmup + eff_mid:
+                disp_gt_stage.clear()
+                mk_stage.clear()
+                dd_tensors.clear()
             if is_full_run and step == int(refine_stop_iter) and (int(steps) - int(refine_stop_iter)) >= 100:
                 seen_steps = torch.zeros((params["means"].shape[0],), dtype=torch.int32, device=device)
             if eff_warmup > 0 and step == eff_warmup:
@@ -1103,16 +1244,7 @@ def train_3dgs_scene(
                             device=device, dtype=torch.uint8
                         )
                 if need_stage_masks:
-                    del sky_stage, disp_gt_stage, mk_stage
-                    if eff_mid > 0:
-                        sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                            mid_w, mid_h, mid_imgs_gpu, mid_images, need_depth_loss=True
-                        )
-                    else:
-                        sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                            width, height, full_imgs_gpu, views.images, need_depth_loss=False
-                        )
-                        dd_tensors.clear()
+                    dd_tensors.clear()
             if eff_mid > 0 and step == eff_warmup + eff_mid:
                 if mid_imgs_gpu is not None:
                     del mid_imgs_gpu
@@ -1125,10 +1257,6 @@ def train_3dgs_scene(
                         device=device, dtype=torch.uint8
                     )
                 if need_stage_masks:
-                    del sky_stage, disp_gt_stage, mk_stage
-                    sky_stage, disp_gt_stage, mk_stage = _build_stage_masks(
-                        width, height, full_imgs_gpu, views.images, need_depth_loss=False
-                    )
                     dd_tensors.clear()
 
             if order_pos >= len(order):
@@ -1141,7 +1269,7 @@ def train_3dgs_scene(
             current_means_lr = lr_means_init * ((lr_means_final / lr_means_init) ** t_frac)
             optimizers["means"].param_groups[0]["lr"] = current_means_lr
 
-            active_sh = min(int(sh_degree), step // 1000)
+            active_sh = min(int(sh_degree), step // sh_interval)
 
             if step < eff_warmup:
                 cur_w, cur_h = half_w, half_h
@@ -1179,20 +1307,24 @@ def train_3dgs_scene(
             scales_act = torch.exp(params["scales"])
             opacities_act = torch.sigmoid(params["opacities"])
 
-            need_ed = is_full_run and (step < int(refine_stop_iter)) and (step % 3 == 0)
+            need_ed = is_full_run and need_stage_masks and (step < int(refine_stop_iter)) and (step % 6 == 0)
+            need_refine = step < int(refine_stop_iter)
+            vm_step = viewmats_gpu[v_idx : v_idx + 1]
+            if pose_opt is not None and 400 <= step < int(steps * 0.90):
+                vm_step = _apply_pose_delta(vm_step, cam_drot[v_idx], cam_dtrans[v_idx])
             renders, alphas, info = rasterization(
                 means=params["means"],
                 quats=params["quats"],
                 scales=scales_act,
                 opacities=opacities_act,
                 colors=sh_coeffs,
-                viewmats=viewmats_gpu[v_idx : v_idx + 1],
+                viewmats=vm_step,
                 Ks=cur_k,
                 width=cur_w,
                 height=cur_h,
                 sh_degree=active_sh,
                 packed=packed,
-                absgrad=True,
+                absgrad=need_refine,
                 near_plane=train_near_plane,
                 far_plane=1e10,
                 render_mode="RGB+ED" if need_ed else "RGB",
@@ -1210,6 +1342,7 @@ def train_3dgs_scene(
                         F.interpolate(is_sky_low[None, None].float(), size=(cur_h, cur_w), mode="nearest")[0, 0]
                         > 0.5
                     )
+                    is_sky_low = is_sky
                 else:
                     is_sky = is_sky_low
                 sky_bg = sky_dome.eval_uv(uv_all[v_idx], cur_h, cur_w)
@@ -1228,12 +1361,7 @@ def train_3dgs_scene(
                 g_v = cam_exp_gain[v_idx].clamp(-0.30, 0.30).view(1, 1, 3)
                 b_v = cam_exp_bias[v_idx].clamp(-0.06, 0.06).view(1, 1, 3)
                 pred_phot = (pred_hwc * torch.exp(g_v) + b_v).clamp(0.0, 1.0)
-                exp_reg = (
-                    0.015 * cam_exp_gain.pow(2).mean()
-                    + 0.04 * cam_exp_bias.pow(2).mean()
-                    + 0.02 * cam_exp_gain.mean(dim=0).pow(2).sum()
-                    + 0.05 * cam_exp_bias.mean(dim=0).pow(2).sum()
-                )
+                exp_reg = 0.015 * g_v.pow(2).mean() + 0.04 * b_v.pow(2).mean()
             else:
                 pred_phot = pred_hwc
                 exp_reg = 0.0
@@ -1254,20 +1382,52 @@ def train_3dgs_scene(
                 if gt_ssim_cache_bytes + entry_bytes <= gt_ssim_max_bytes:
                     gt_ssim_cache[v_idx] = gt_stats
                     gt_ssim_cache_bytes += entry_bytes
-            ssim_val = gaussian_ssim_11x11(pred_ssim, gt_ssim, gt_stats=gt_stats)
+            if _FUSED_SSIM_FN is not None and pred_ssim.is_cuda:
+                ssim_val = _FUSED_SSIM_FN(pred_ssim.contiguous(), gt_ssim.contiguous())
+            else:
+                ssim_val = gaussian_ssim_11x11(pred_ssim, gt_ssim, gt_stats=gt_stats)
 
-            s_max = scales_act.max(dim=-1).values
-            s_min = scales_act.min(dim=-1).values
-            if is_full_run and d_cam_buf is not None:
+            if packed:
+                g_ids = info.get("gaussian_ids")
+            else:
+                g_ids = torch.nonzero(
+                    (info["radii"] > 0).all(dim=-1).any(dim=0), as_tuple=False
+                ).squeeze(-1)
+            visible_ok = g_ids is not None and g_ids.numel() > 0
+            if visible_ok:
+                scales_v = scales_act[g_ids]
+                opacities_v = opacities_act[g_ids]
+                d_cam_v = d_cam_buf[g_ids] if d_cam_buf is not None else None
+            else:
+                scales_v = scales_act
+                opacities_v = opacities_act
+                d_cam_v = d_cam_buf
+
+            s_max = scales_v.max(dim=-1).values
+            s_min = scales_v.min(dim=-1).values
+            if is_full_run and d_cam_v is not None:
                 excess_aniso = F.relu(s_max / s_min.clamp(min=1e-5) - 6.0)
                 aniso_reg = 0.008 * excess_aniso.mean() + 0.002 * excess_aniso.pow(2).clamp(max=100.0).mean()
-                allowed_s = torch.clamp(0.05 * d_cam_buf, min=0.008, max=max(0.20, 0.32 * float(scene_scale)))
+                max_allowed_s = (
+                    max(2.0, 3.5 * float(scene_scale))
+                    if is_outdoor
+                    else max(0.35, 0.60 * float(scene_scale))
+                )
+                allowed_s = torch.clamp(
+                    (0.06 if is_outdoor else 0.045) * d_cam_v, min=0.008, max=max_allowed_s
+                )
                 scale_reg = 0.015 * F.relu(s_max - allowed_s).mean()
-                opa_reg = 0.0002 * opacities_act.mean()
-                sh_reg = 0.001 * params["shN"].pow(2).mean() if params["shN"].numel() > 0 else 0.0
+                opa_reg = 0.0002 * opacities_v.mean()
+                sh_reg: torch.Tensor | float = 0.0
+                n_rest_active = (active_sh + 1) ** 2 - 1
+                if active_sh > 0 and visible_ok:
+                    sh_reg = (
+                        (0.001 if is_outdoor else 0.0025)
+                        * params["shN"][g_ids][:, :n_rest_active].pow(2).mean()
+                    )
                 extra_reg: torch.Tensor | float = opa_reg + sh_reg + scale_reg + exp_reg
                 if sky_dome is not None:
-                    extra_reg = extra_reg + 0.025 * (al_hw * is_sky.float()).mean() + 0.02 * sky_dome.smoothness_loss()
+                    extra_reg = extra_reg + 0.008 * (al_hw * is_sky.float()).mean() + 0.02 * sky_dome.smoothness_loss()
                 if ed_hw is not None and is_sky_low is not None:
                     mh, mw = is_sky_low.shape
                     if (cur_h, cur_w) != (mh, mw):
@@ -1288,15 +1448,31 @@ def train_3dgs_scene(
                     )
                     extra_reg = extra_reg + tv_disp
                     if step < (eff_warmup + eff_mid) and (v_idx in disp_gt_stage):
-                        mk_r = mk_stage[v_idx] & (al_d.detach() > 0.4)
-                        if mk_r.any():
-                            extra_reg = extra_reg + 0.02 * F.smooth_l1_loss(disp[mk_r], disp_gt_stage[v_idx][mk_r], beta=0.05)
+                        dg_stage = disp_gt_stage[v_idx]
+                        mk_gt = mk_stage[v_idx]
+                        if dg_stage.shape != (mh, mw):
+                            dg_stage = F.interpolate(
+                                dg_stage[None, None], size=(mh, mw),
+                                mode="bilinear", align_corners=False,
+                            )[0, 0]
+                            mk_gt = (
+                                F.interpolate(
+                                    mk_gt[None, None].float(), size=(mh, mw),
+                                    mode="nearest",
+                                )[0, 0]
+                                > 0.5
+                            )
+                        mk_r = mk_gt & (al_d.detach() > 0.4)
+                        diff_d = F.smooth_l1_loss(disp, dg_stage, beta=0.05, reduction="none")
+                        m_f = mk_r.float()
+                        extra_reg = extra_reg + 0.02 * (diff_d * m_f).sum() / m_f.sum().clamp(min=1.0)
                 loss = 0.8 * l1 + 0.2 * (1.0 - ssim_val) + aniso_reg + extra_reg
             else:
                 aniso_reg = 0.005 * F.relu(s_max / s_min.clamp(min=1e-5) - 10.0).mean()
                 loss = 0.8 * l1 + 0.2 * (1.0 - ssim_val) + aniso_reg
 
-            strategy.step_pre_backward(params, optimizers, strategy_state, step, info)
+            if need_refine:
+                strategy.step_pre_backward(params, optimizers, strategy_state, step, info)
             loss.backward()
 
             n_gs = params["means"].shape[0]
@@ -1319,42 +1495,89 @@ def train_3dgs_scene(
                 sky_opt.step()
                 sky_opt.zero_grad(set_to_none=True)
             if exp_opt is not None:
+                view_vis_buf.zero_()
+                view_vis_buf[v_idx] = True
                 if step >= 200:
-                    exp_opt.step()
+                    exp_opt.step(visibility=view_vis_buf)
                 exp_opt.zero_grad(set_to_none=True)
                 with torch.no_grad():
                     cam_exp_gain.data.clamp_(-0.30, 0.30)
                     cam_exp_bias.data.clamp_(-0.06, 0.06)
+                    if step >= 200 and step % 50 == 0:
+                        cam_exp_gain.data -= cam_exp_gain.data.mean(dim=0, keepdim=True)
+                        cam_exp_bias.data -= cam_exp_bias.data.mean(dim=0, keepdim=True)
+
+            if pose_opt is not None:
+                view_vis_buf.zero_()
+                view_vis_buf[v_idx] = True
+                if 400 <= step < int(steps * 0.90):
+                    frac_p = float(step - 400) / float(max(1, int(steps * 0.90) - 400))
+                    new_lr = 1e-4 * (0.01 ** frac_p)
+                    for pg in pose_opt.param_groups:
+                        pg["lr"] = new_lr
+                    pose_opt.step(visibility=view_vis_buf)
+                pose_opt.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    cam_drot.data.clamp_(-0.02, 0.02)
+                    t_lim = 0.02 * float(scene_scale)
+                    cam_dtrans.data.clamp_(-t_lim, t_lim)
 
             with torch.no_grad():
-                params["scales"].data.clamp_(min=min_log_scale)
+                if max_log_scale is not None:
+                    params["scales"].data.clamp_(min=min_log_scale, max=max_log_scale)
+                else:
+                    params["scales"].data.clamp_(min=min_log_scale)
 
-            if step < int(refine_stop_iter) and params["means"].shape[0] < int(cap_max):
-                strategy.step_post_backward(
-                    params, optimizers, strategy_state, step, info, packed=packed
-                )
-                if (
-                    is_full_run
-                    and int(steps) >= 600
-                    and step > 0
-                    and int(reset_every) > 0
-                    and (step % int(reset_every) == 0)
-                    and (step + pause_refine + int(refine_every)) < int(refine_stop_iter)
-                ):
-                    reset_opa(params=params, optimizers=optimizers, state=strategy_state, value=0.025)
+            if need_refine:
+                near_cap = params["means"].shape[0] >= int(cap_max * 0.95)
+                if near_cap and base_grow_grad2d is not None:
+                    # Keep pruning / opacity resets alive at the cap, but do not
+                    # let a single grow step overshoot the VRAM budget.
+                    strategy.grow_grad2d = 1e9
+                try:
+                    strategy.step_post_backward(
+                        params, optimizers, strategy_state, step, info, packed=packed
+                    )
+                finally:
+                    if near_cap and base_grow_grad2d is not None:
+                        strategy.grow_grad2d = base_grow_grad2d
+                n_after = int(params["means"].shape[0])
+                if n_after > int(cap_max):
+                    excess = n_after - int(cap_max)
+                    rm_idx = torch.topk(
+                        params["opacities"].detach(), k=excess, largest=False
+                    ).indices
+                    rm_mask = torch.zeros(n_after, dtype=torch.bool, device=device)
+                    rm_mask[rm_idx] = True
+                    remove(
+                        params=params,
+                        optimizers=optimizers,
+                        state=strategy_state,
+                        mask=rm_mask,
+                    )
+                    if d_cam_buf is not None:
+                        d_cam_buf = _compute_nearest_cam_dist(
+                            params["means"].detach(), cam_centers_gpu
+                        )
                 if is_full_run and (step % 100 == 0 or (d_cam_buf is not None and len(d_cam_buf) != params["means"].shape[0])):
                     d_cam_buf = _compute_nearest_cam_dist(params["means"].detach(), cam_centers_gpu)
                 with torch.no_grad():
                     if is_full_run and step >= 400 and (step % 20 == 0):
                         s_max_log = params["scales"].data.max(dim=-1, keepdim=True).values
                         params["scales"].data.clamp_(min=(s_max_log - max_aniso_log))
-                    params["scales"].data.clamp_(min=min_log_scale)
+                    if max_log_scale is not None:
+                        params["scales"].data.clamp_(min=min_log_scale, max=max_log_scale)
+                    else:
+                        params["scales"].data.clamp_(min=min_log_scale)
             else:
                 if is_full_run and (step % 20 == 0 or step == int(steps) - 1):
                     with torch.no_grad():
                         s_max_log = params["scales"].data.max(dim=-1, keepdim=True).values
                         params["scales"].data.clamp_(min=(s_max_log - max_aniso_log))
-                        params["scales"].data.clamp_(min=min_log_scale)
+                        if max_log_scale is not None:
+                            params["scales"].data.clamp_(min=min_log_scale, max=max_log_scale)
+                        else:
+                            params["scales"].data.clamp_(min=min_log_scale)
                 if is_full_run and step % 200 == 0:
                     d_cam_buf = _compute_nearest_cam_dist(params["means"].detach(), cam_centers_gpu)
 
@@ -1457,9 +1680,10 @@ def train_3dgs_scene(
             means_np = params["means"].detach().cpu().numpy()
             op_vals = torch.sigmoid(params["opacities"]).detach().cpu().numpy()
             op_mask = op_vals >= 0.01
+            dist_cap_mult = 60.0 if is_outdoor else 40.0
             dist_cent_mask = (
                 np.linalg.norm(means_np - cam_centroid[None, :], axis=1)
-                <= (40.0 * float(scene_scale))
+                <= (dist_cap_mult * float(scene_scale))
             )
             cam_tree = cKDTree(cam_centers)
             d_cam, _ = cam_tree.query(means_np, k=1)
@@ -1470,26 +1694,34 @@ def train_3dgs_scene(
                 scales_np = torch.exp(params["scales"]).detach().cpu().numpy()
                 smax_np = scales_np.max(axis=1)
                 near_bloat = (d_cam < max(0.12, 0.20 * inv_scale)) & (smax_np > 0.25 * d_cam)
-                giant_out = smax_np > max(0.32, 0.48 * float(scene_scale))
+                abs_giant_lim = (
+                    max(2.0, 3.5 * float(scene_scale))
+                    if is_outdoor
+                    else max(0.45, 0.70 * float(scene_scale))
+                )
+                giant_out = (smax_np > np.maximum(0.35, 0.25 * d_cam)) | (smax_np > abs_giant_lim)
                 keep_np = keep_np & (~near_bloat) & (~giant_out)
                 sh0_lum_np = np.clip(
                     _SH_C0 * params["sh0"][:, 0, :].detach().cpu().numpy() + 0.5, 0.0, 1.0
                 ).mean(axis=1)
+                near_prune_r = max(2.0, 3.5 * float(scene_scale))
                 if sky_dome is not None:
                     cam_cent_y = float(np.median(cam_centers[:, 1]))
                     overhead_white = (
-                        (means_np[:, 1] < cam_cent_y - 0.35 * float(scene_scale))
-                        & (sh0_lum_np > 0.92)
-                        & (smax_np > 0.05 * max(0.7, float(scene_scale)))
+                        (d_cam < near_prune_r)
+                        & (means_np[:, 1] < cam_cent_y - 0.35 * float(scene_scale))
+                        & (sh0_lum_np > 0.95)
+                        & (smax_np > 0.08 * max(0.7, float(scene_scale)))
                     )
                     keep_np = keep_np & (~overhead_white)
                 if seen_steps is not None and len(seen_steps) == len(means_np):
                     seen_np = seen_steps.detach().cpu().numpy()
                     min_hits = max(3, (int(steps) - int(refine_stop_iter)) // max(1, num_views * 3))
                     low_hit_smear = (
-                        (seen_np <= min_hits)
-                        & (smax_np > max(0.045, 0.06 * float(scene_scale)))
-                        & ((op_vals < 0.35) | (sh0_lum_np > 0.78))
+                        (d_cam < near_prune_r)
+                        & (seen_np <= min_hits)
+                        & (smax_np > np.maximum(0.06 * float(scene_scale), 0.12 * d_cam))
+                        & ((op_vals < 0.30) | (sh0_lum_np > 0.85))
                     )
                     keep_np = keep_np & (~low_hit_smear)
             if int(keep_np.sum()) >= max(100, int(0.1 * len(keep_np))):
@@ -1884,7 +2116,7 @@ def load_splats_ply(
         if k_rest_total >= 15 and float(np.abs(sh_n_np[:, 8:, :]).max()) > 1e-6:
             sh_deg = 3
             sh_n_np = sh_n_np[:, :15, :]
-        elif k_rest_total >= 8 and float(np.abs(sh_n_np[:, :8, :]).max()) > 1e-6:
+        elif k_rest_total >= 8 and float(np.abs(sh_n_np[:, 3:8, :]).max()) > 1e-6:
             sh_deg = 2
             sh_n_np = sh_n_np[:, :8, :]
         elif k_rest_total >= 3 and float(np.abs(sh_n_np[:, :3, :]).max()) > 1e-6:

@@ -68,12 +68,25 @@ class DepthEngine:
         self._model = None
         self._da3_model = None
         self.last_used_da3: bool = False
+        self._da3_model_id: Optional[str] = None
 
-    def _ensure_da3_loaded(self) -> bool:
-        if self._da3_model is not None:
+    def _ensure_da3_loaded(self, target_size: str = "large") -> bool:
+        desired_id = (
+            "depth-anything/DA3-LARGE-1.1"
+            if str(target_size).strip().lower() == "large"
+            else "depth-anything/DA3-BASE"
+        )
+        if self._da3_model is not None and self._da3_model_id == desired_id:
             if next(self._da3_model.parameters()).device.type != torch.device(self.device).type:
                 self._da3_model.to(self.device)
             return True
+
+        if self._da3_model is not None:
+            del self._da3_model
+            self._da3_model = None
+            self._da3_model_id = None
+            if self._is_cuda:
+                torch.cuda.empty_cache()
 
         if self._model is not None:
             del self._model
@@ -83,9 +96,22 @@ class DepthEngine:
 
         try:
             DepthAnything3 = _import_da3_class()
-            self._da3_model = DepthAnything3.from_pretrained("depth-anything/DA3-BASE").to(self.device).eval()
+            self._da3_model = DepthAnything3.from_pretrained(desired_id).to(self.device).eval()
+            self._da3_model_id = desired_id
             return True
         except Exception as e:
+            if desired_id != "depth-anything/DA3-BASE":
+                print(f"[WARNING] {desired_id} load failed ({e}); falling back to DA3-BASE")
+                try:
+                    if self._is_cuda:
+                        torch.cuda.empty_cache()
+                    DepthAnything3 = _import_da3_class()
+                    self._da3_model = DepthAnything3.from_pretrained("depth-anything/DA3-BASE").to(self.device).eval()
+                    self._da3_model_id = "depth-anything/DA3-BASE"
+                    return True
+                except Exception as e2:
+                    print(f"[WARNING] DA3-BASE fallback load failed ({e2}); falling back to DA2")
+                    return False
             print(f"[WARNING] DA3-BASE load failed ({e}); falling back to DA2")
             return False
 
@@ -178,13 +204,14 @@ class DepthEngine:
         use_da3 = (target_size != "small") and (poses is not None and intrinsics is not None and len(poses) == len(frames) and len(frames) >= 2)
         used_da3 = False
 
-        if use_da3 and self._ensure_da3_loaded():
+        if use_da3 and self._ensure_da3_loaded(target_size):
             used_da3 = True
             n = len(frames)
             target_med_z = 4.5 if is_outdoor else 2.6
-            da3_res = 644 if target_size == "large" else 504
-            win_size = min(6 if target_size == "large" else 8, n)
-            win_stride = max(1, win_size - 2)
+            is_da3_large = self._da3_model_id == "depth-anything/DA3-LARGE-1.1"
+            da3_res = 644 if is_da3_large else 504
+            win_size = min(4 if is_da3_large else 8, n)
+            win_stride = max(1, win_size - 1)
 
             if n <= win_size:
                 win_starts = [0]
@@ -213,14 +240,47 @@ class DepthEngine:
                     exts[m_i, 3, 3] = 1.0
                 ixts = np.repeat(intrinsics.astype(np.float32)[None, :, :], len(w_idxs), axis=0)
 
-                with torch.inference_mode():
-                    pred = self._da3_model.inference(
-                        image=imgs,
-                        extrinsics=exts,
-                        intrinsics=ixts,
-                        align_to_input_ext_scale=False,
-                        process_res=da3_res,
-                    )
+                def _run_da3_window(res_px: int):
+                    with torch.inference_mode():
+                        if self._is_cuda:
+                            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                                return self._da3_model.inference(
+                                    image=imgs,
+                                    extrinsics=exts,
+                                    intrinsics=ixts,
+                                    align_to_input_ext_scale=False,
+                                    process_res=res_px,
+                                )
+                        return self._da3_model.inference(
+                            image=imgs,
+                            extrinsics=exts,
+                            intrinsics=ixts,
+                            align_to_input_ext_scale=False,
+                            process_res=res_px,
+                        )
+
+                try:
+                    pred = _run_da3_window(da3_res)
+                except torch.cuda.OutOfMemoryError:
+                    if self._is_cuda:
+                        torch.cuda.empty_cache()
+                    if is_da3_large and da3_res > 504:
+                        da3_res = 504
+                        imgs = imgs[: min(3, len(imgs))]
+                        exts = exts[: len(imgs)]
+                        ixts = ixts[: len(imgs)]
+                        w_idxs = w_idxs[: len(imgs)]
+                        try:
+                            pred = _run_da3_window(da3_res)
+                        except torch.cuda.OutOfMemoryError:
+                            if self._is_cuda:
+                                torch.cuda.empty_cache()
+                            self._ensure_da3_loaded("base")
+                            is_da3_large = False
+                            pred = _run_da3_window(504)
+                    else:
+                        raise
 
                 d_win = np.asarray(pred.depth, dtype=np.float32)
                 c_win = np.asarray(pred.conf, dtype=np.float32) if pred.conf is not None else np.ones_like(d_win)
@@ -247,7 +307,38 @@ class DepthEngine:
                 if s_win is None:
                     med_d = float(np.median(d_win[d_win > 1e-4])) if np.any(d_win > 1e-4) else 1.0
                     s_win = 1.0 / max(med_d, 1e-3)
-                d_win_scaled = d_win * float(s_win * target_med_z)
+                base_scale = float(s_win * target_med_z)
+                win_scale = base_scale
+                if w_i > 0:
+                    # Chain this window onto the already-accumulated depth scale so
+                    # overlapping frames cannot tear/step between independent windows.
+                    ratio_parts = []
+                    for m_i, k in enumerate(w_idxs):
+                        if cnt_acc[k] <= 0:
+                            continue
+                        prev_d = depth_acc[k] / np.maximum(w_acc[k], 1e-6)
+                        d_r = cv2.resize(
+                            d_win[m_i], (w, h), interpolation=cv2.INTER_LINEAR
+                        ).astype(np.float32)
+                        c_r = cv2.resize(
+                            c_win[m_i], (w, h), interpolation=cv2.INTER_LINEAR
+                        ).astype(np.float32)
+                        ok = (prev_d > 0.05) & (d_r > 1e-4) & (
+                            c_r >= float(np.median(c_r))
+                        )
+                        if np.any(ok):
+                            ratio_parts.append(prev_d[ok] / d_r[ok])
+                    if ratio_parts:
+                        overlap_ratios = np.concatenate(ratio_parts)
+                        if overlap_ratios.size >= 64:
+                            win_scale = float(
+                                np.clip(
+                                    np.median(overlap_ratios),
+                                    0.25 * base_scale,
+                                    4.0 * base_scale,
+                                )
+                            )
+                d_win_scaled = d_win * win_scale
 
                 for m_i, k in enumerate(w_idxs):
                     dk = cv2.resize(d_win_scaled[m_i], (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
@@ -257,6 +348,11 @@ class DepthEngine:
                     w_acc[k] += wk
                     conf_acc[k] += ck
                     cnt_acc[k] += 1
+
+                # Free the window prediction tensors before the next window peaks.
+                del pred
+                if self._is_cuda:
+                    torch.cuda.empty_cache()
 
                 if progress_cb:
                     p0, p1 = progress_range
@@ -328,6 +424,8 @@ class DepthEngine:
         border_mask = np.zeros((h, w), dtype=bool)
         border_mask[bh : h - bh, bw : w - bw] = True
         f_approx = 0.92 * max(w, h)
+        fx_eff = float(intrinsics[0, 0]) if intrinsics is not None else f_approx
+        fy_eff = float(intrinsics[1, 1]) if intrinsics is not None else f_approx
         y_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
 
         has_pose_rays = (poses is not None and intrinsics is not None and len(poses) == len(frames))
@@ -363,8 +461,8 @@ class DepthEngine:
 
             dz_dx = np.gradient(raw_depth, axis=1)
             dz_dy = np.gradient(raw_depth, axis=0)
-            nx = -dz_dx * f_approx
-            ny = -dz_dy * f_approx
+            nx = -dz_dx * fx_eff
+            ny = -dz_dy * fy_eff
             nz = -raw_depth
             n_mag = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
             cos_view = np.abs(nz) / n_mag

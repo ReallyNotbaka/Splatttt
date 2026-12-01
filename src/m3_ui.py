@@ -1810,16 +1810,16 @@ class M3VideoPreview(QWidget):
         self._qimage: Optional[QImage] = None
         self._pal = resolve_palette("graphite_cobalt")
         self._drag_hover = False
-        self.setMinimumHeight(140)
-        self.setMaximumHeight(210)
+        self.setMinimumHeight(104)
+        self.setMaximumHeight(124)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def sizeHint(self) -> QSize:
-        return QSize(320, 175)
+        return QSize(320, 114)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(200, 112)
+        return QSize(200, 100)
 
     def set_palette_colors(self, pal: M3Palette):
         self._pal = pal
@@ -1862,25 +1862,25 @@ class M3VideoPreview(QWidget):
             p.drawImage(QRectF(dx, dy, dw, dh), self._qimage)
         else:
             cx, cy = rect.center().x(), rect.center().y()
-            badge_r = 22.0
+            badge_r = 18.0
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(QColor(self._pal.secondary_container)))
-            p.drawEllipse(QPointF(cx, cy - 16.0), badge_r, badge_r)
+            p.drawEllipse(QPointF(cx, cy - 18.0), badge_r, badge_r)
             draw_m3_icon(
                 p,
                 "upload",
-                QRectF(cx - 10.0, cy - 26.0, 20.0, 20.0),
+                QRectF(cx - 9.0, cy - 27.0, 18.0, 18.0),
                 QColor(self._pal.on_secondary_container),
                 stroke=1.9,
             )
 
             f_title = QFont(self.font())
-            f_title.setPixelSize(13)
+            f_title.setPixelSize(12)
             f_title.setWeight(QFont.Weight.DemiBold)
             p.setFont(f_title)
             p.setPen(QColor(self._pal.on_surface))
             p.drawText(
-                QRectF(12.0, cy + 14.0, rect.width() - 24.0, 20.0),
+                QRectF(12.0, cy + 6.0, rect.width() - 24.0, 18.0),
                 Qt.AlignmentFlag.AlignCenter,
                 "Drop a video or click to browse",
             )
@@ -1890,9 +1890,9 @@ class M3VideoPreview(QWidget):
             p.setFont(f_sub)
             p.setPen(QColor(self._pal.on_surface_variant))
             p.drawText(
-                QRectF(12.0, cy + 34.0, rect.width() - 24.0, 18.0),
+                QRectF(12.0, cy + 24.0, rect.width() - 24.0, 16.0),
                 Qt.AlignmentFlag.AlignCenter,
-                "MP4, MOV, MKV, or WebM of any length",
+                "MP4, MOV, MKV, or WebM",
             )
 
         p.setClipping(False)

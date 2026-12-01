@@ -21,13 +21,16 @@ import cv2
 import numpy as np
 import open3d as o3d
 import open3d.core as o3c
-from scipy.ndimage import distance_transform_edt
 import torch
 import torch.nn.functional as F
 import xatlas
 
 from src.pose_tracker import CameraPose
-from src.video_ingest import VideoFrame
+from src.video_ingest import (
+    VideoFrame,
+    _apply_rot,
+    _detect_pyav_rotation_code,
+)
 
 
 TEXEL_CHUNK = 2_000_000
@@ -408,6 +411,8 @@ def _iter_highres_frames_pyav(
             frame_iter = None
             last_ts: Optional[float] = None
             est_gop_sec: float = 0.0
+            rot_code: Optional[int] = None
+            rot_checked = False
 
             while remaining:
                 slot_idx, _f_idx, f_ts = remaining[0]
@@ -447,9 +452,21 @@ def _iter_highres_frames_pyav(
                 if frame is None:
                     break
 
-                rgb = frame.reformat(
-                    width=w_hi, height=h_hi, format="rgb24", interpolation="AREA"
-                ).to_ndarray()
+                try:
+                    bgr = frame.to_ndarray(format="bgr24")
+                except Exception:
+                    bgr = frame.reformat(format="bgr24").to_ndarray()
+                bgr = np.ascontiguousarray(bgr, dtype=np.uint8)
+                if not rot_checked:
+                    try:
+                        rot_code = _detect_pyav_rotation_code(video_path, stream, bgr)
+                    except Exception:
+                        rot_code = None
+                    rot_checked = True
+                bgr = _apply_rot(bgr, rot_code)
+                if (bgr.shape[1], bgr.shape[0]) != (w_hi, h_hi):
+                    bgr = cv2.resize(bgr, (w_hi, h_hi), interpolation=cv2.INTER_AREA)
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 remaining.pop(0)
                 last_ts = max(0.0, float(frame.time) - stream_start)
                 yield slot_idx, np.ascontiguousarray(rgb, dtype=np.uint8)
@@ -618,6 +635,13 @@ def bake_highres_uv_texture(
                 cap_try.release()
     map_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
 
+    has_memmap = any(
+        getattr(frames[i], "highres_memmap_ref", None) is not None
+        for i in bake_views
+    )
+    if has_memmap and max_src_dim == 1600:
+        max_src_dim = 2048
+
     k = min(float(max_src_dim), float(max(orig_w, orig_h))) / float(max(w_work, h_work))
     if k > 1.001:
         w_hi = max(w_work, int(round(w_work * k)))
@@ -625,8 +649,12 @@ def bake_highres_uv_texture(
     else:
         w_hi, h_hi = w_work, h_work
 
+    all_cached_hi = all(
+        (frames[i].get_highres_rgb() is not None if hasattr(frames[i], "get_highres_rgb") else getattr(frames[i], "highres_rgb", None) is not None)
+        for i in bake_views
+    )
     highres_frames_iter = None
-    if video_path is not None and Path(video_path).exists() and k > 1.001:
+    if not all_cached_hi and video_path is not None and Path(video_path).exists() and k > 1.001:
         highres_targets = [
             (vi, int(frames[i].index), float(frames[i].timestamp))
             for vi, i in enumerate(bake_views)
@@ -650,7 +678,9 @@ def bake_highres_uv_texture(
                 )
 
                 rgb_hi = None
-                if highres_frames_iter is not None:
+                if hasattr(frames[i], "get_highres_rgb"):
+                    rgb_hi = frames[i].get_highres_rgb()
+                if rgb_hi is None and highres_frames_iter is not None:
                     try:
                         slot_i, f_rgb = next(highres_frames_iter)
                         if slot_i == vi:
@@ -725,6 +755,20 @@ def bake_highres_uv_texture(
                         & (v >= 2.0)
                         & (v < h_work - 2.0)
                     )
+                    in_local = torch.nonzero(inside, as_tuple=False).squeeze(-1)
+                    if in_local.numel() == 0:
+                        e_f = torch.empty(0, dtype=torch.float32, device=dev)
+                        e_b = torch.empty(0, dtype=torch.bool, device=dev)
+                        e_g = torch.empty((0, 2), dtype=torch.float32, device=dev)
+                        return (
+                            e_f, e_f, e_f, e_f, e_f, e_f, e_f, e_b, e_g, e_f,
+                            e_f, e_f, idx[:0],
+                        )
+                    p = p[in_local]
+                    nr = nr[in_local]
+                    z = z[in_local]
+                    u = u[in_local]
+                    v = v[in_local]
                     u_n = (u / max(1, w_work - 1)) * 2.0 - 1.0
                     v_n = (v / max(1, h_work - 1)) * 2.0 - 1.0
                     grid = torch.stack([u_n, v_n], dim=-1).view(1, 1, -1, 2)
@@ -752,13 +796,14 @@ def bake_highres_uv_texture(
                     # positive "looking up" ray component.
                     dist = torch.norm(p - t_wc.unsqueeze(0), dim=-1)
                     d_w_up = -(p[:, 1] - t_wc[1]) / torch.clamp(dist, min=1e-4)
-                    ok = inside & m_obs & (dz < vis_tol) & (cos_v > 0.10)
+                    ok = m_obs & (dz < vis_tol) & (cos_v > 0.10)
                     return (
                         p, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u, v,
+                        idx[in_local],
                     )
 
                 # --- exposure gain from a quick texel subsample -----------------
-                p_g, z_g, u_n_g, v_n_g, dz_g, _, cos_g, ok_g, grid_g, up_g, _, _ = _project(gain_idx)
+                p_g, z_g, u_n_g, v_n_g, dz_g, _, cos_g, ok_g, grid_g, up_g, _, _, ok_glob_g = _project(gain_idx)
                 gain = torch.ones(3, dtype=torch.float32, device=dev)
                 if int(ok_g.sum()) >= 32:
                     rgb_g = (
@@ -770,7 +815,7 @@ def bake_highres_uv_texture(
                         .squeeze(1)
                         .T
                     )
-                    fb_g = fb_t[gain_idx][ok_g].to(dev)
+                    fb_g = fb_t[ok_glob_g][ok_g].to(dev)
                     sky_g = _sky_pixels(rgb_g, up_g[ok_g], scene_type == "outdoor")
                     bright = (
                         (rgb_g.mean(dim=-1) > 25.0)
@@ -787,12 +832,12 @@ def bake_highres_uv_texture(
                 for start in range(0, n_valid, TEXEL_CHUNK):
                     end = min(start + TEXEL_CHUNK, n_valid)
                     idx = torch.arange(start, end, dtype=torch.long, device=store_dev)
-                    p, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px = _project(idx)
+                    p, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px, ok_glob = _project(idx)
                     n_ok = int(ok.sum())
                     if n_ok == 0:
                         continue
 
-                    ok_idx = idx[ok]
+                    ok_idx = ok_glob[ok]
                     rgb_ok = (
                         F.grid_sample(
                             rgb_t, grid[:, :, ok, :], mode="bilinear",
@@ -814,7 +859,7 @@ def bake_highres_uv_texture(
                     else:
                         sel = torch.zeros_like(ok)
                         sel[ok] = keep
-                    ok_idx = idx[sel]
+                    ok_idx = ok_glob[sel]
                     rgb_ok = rgb_ok[keep]
 
                     cos_ok = cos_v[sel]
@@ -838,7 +883,7 @@ def bake_highres_uv_texture(
                         * depth_agree
                         * edge_fade
                     )
-                    log_s = 9.0 * torch.log(base_score.clamp(min=1e-6))
+                    log_s = 6.0 * torch.log(base_score.clamp(min=1e-6))
 
                     cur = ok_idx.to(store_dev)
                     prev_m = m_log_s[cur]
@@ -877,11 +922,40 @@ def bake_highres_uv_texture(
     if dev == "cuda":
         torch.cuda.empty_cache()
 
-    # 3px gutter dilation inside 4px island padding so mipmaps never bleed seams
-    if np.any(~valid_mask):
-        dist, inds = distance_transform_edt(~valid_mask, return_indices=True)
-        fill = (~valid_mask) & (dist <= 3.0)
-        if np.any(fill):
-            tex_rgb[fill] = tex_rgb[inds[0][fill], inds[1][fill]]
+    # 3px gutter dilation inside 4px island padding so mipmaps never bleed seams.
+    # Iterative masked box-filter dilation (~40 ms) instead of a global 4096^2 EDT.
+    filled_valid = valid_mask.copy()
+    if np.any(~filled_valid):
+        tex_f = tex_rgb.astype(np.float32)
+        for _ in range(3):
+            w_f = filled_valid.astype(np.float32)
+            w_sum = cv2.boxFilter(
+                w_f, ddepth=-1, ksize=(3, 3), normalize=False,
+                borderType=cv2.BORDER_REPLICATE,
+            )
+            grow = (~filled_valid) & (w_sum > 0.5)
+            if not np.any(grow):
+                break
+            c_sum = cv2.boxFilter(
+                tex_f * w_f[:, :, None], ddepth=-1, ksize=(3, 3),
+                normalize=False, borderType=cv2.BORDER_REPLICATE,
+            )
+            tex_f[grow] = c_sum[grow] / w_sum[grow, None]
+            filled_valid[grow] = True
+        tex_rgb = np.clip(np.round(tex_f), 0, 255).astype(np.uint8)
+
+    # Refresh vertex colours from the sharp baked atlas so PLY / point exports
+    # inherit high-res texture instead of the blurry 32-view fallback colours.
+    u_col = np.clip(
+        np.round(uvs_gl[:, 0] * (tex_size - 1)).astype(np.int32), 0, tex_size - 1
+    )
+    v_row = np.clip(
+        np.round((1.0 - uvs_gl[:, 1]) * (tex_size - 1)).astype(np.int32),
+        0,
+        tex_size - 1,
+    )
+    c_uv = np.where(
+        filled_valid[v_row, u_col, None], tex_rgb[v_row, u_col], c_uv
+    ).astype(np.uint8)
 
     return v_uv, f_uv, n_uv, c_uv, uvs_gl, tex_rgb

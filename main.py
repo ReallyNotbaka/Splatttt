@@ -6,6 +6,21 @@ import time
 from src.presets import DEFAULT_PRESET_NAME, PresetManager
 
 
+def apply_cli_preset_overrides(preset, args):
+    """Apply parsed CLI overrides to ``preset`` and return a sanitized copy."""
+    if args.max_frames is not None:
+        preset.max_frames = args.max_frames
+    if args.out_dir is not None:
+        preset.out_dir = args.out_dir
+    if args.scene_type is not None:
+        preset.scene_type = args.scene_type
+    if args.max_anchors is not None:
+        preset.max_anchors = args.max_anchors
+    if args.recon_mode is not None:
+        preset.recon_mode = args.recon_mode
+    return preset.sanitized()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="arg: turn videos of any length n into an interactive 3D environment"
@@ -69,6 +84,32 @@ def main():
         help="override SfM anchor budget (0 for auto adaptive 140..360, or explicit 12..500)",
     )
     parser.add_argument(
+        "--recon-mode",
+        choices=["tsdf", "3dgs"],
+        default=None,
+        help="reconstruction mode override: tsdf mesh or 3dgs splats",
+    )
+    parser.add_argument(
+        "--export-splat",
+        action="store_true",
+        help="also export scene_splats.splat in --cli 3DGS mode",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass disk stage cache and recompute all stages",
+    )
+    parser.add_argument(
+        "--sfm-features",
+        choices=["auto", "aliked", "disk", "sift"],
+        default="auto",
+        help="local feature backend for Stage 2 SfM",
+    )
+    parser.add_argument("--gs-steps", type=int, default=0, help="override 3DGS training steps")
+    parser.add_argument("--gs-max-dim", type=int, default=0, help="override 3DGS max training image dimension")
+    parser.add_argument("--gs-cap-max", type=int, default=0, help="override 3DGS max splat count")
+    parser.add_argument("--gs-sh-degree", type=int, default=-1, help="override 3DGS SH degree (0..3)")
+    parser.add_argument(
         "--start-sec",
         type=float,
         default=0.0,
@@ -94,15 +135,7 @@ def main():
         return
 
     preset = preset_mgr.get(args.preset)
-    if args.max_frames is not None:
-        preset.max_frames = args.max_frames
-    if args.out_dir is not None:
-        preset.out_dir = args.out_dir
-    if args.scene_type is not None:
-        preset.scene_type = args.scene_type
-    if args.max_anchors is not None:
-        preset.max_anchors = args.max_anchors
-    preset = preset.sanitized()
+    preset = apply_cli_preset_overrides(preset, args)
 
     video_path = Path(args.video) if args.video else None
 
@@ -129,6 +162,12 @@ def main():
             cfg.start_sec = args.start_sec
         if args.end_sec > 0.0:
             cfg.end_sec = args.end_sec
+        cfg.use_cache = not bool(getattr(args, "no_cache", False))
+        cfg.sfm_features = str(getattr(args, "sfm_features", "auto"))
+        cfg.gs_steps = int(getattr(args, "gs_steps", 0) or 0)
+        cfg.gs_max_dim = int(getattr(args, "gs_max_dim", 0) or 0)
+        cfg.gs_cap_max = int(getattr(args, "gs_cap_max", 0) or 0)
+        cfg.gs_sh_degree = int(getattr(args, "gs_sh_degree", -1))
 
         def _cli_progress(frac: float, msg: str):
             pct = int(round(frac * 100))
@@ -141,6 +180,13 @@ def main():
         res = pipe.run(video_path, config=cfg, progress_cb=_cli_progress)
         if getattr(res, "splat_scene", None) is not None:
             print(f"saved 3DGS splats -> {res.splat_ply_path}")
+            if args.export_splat:
+                from src.gsplat_engine import export_splats_dot_splat
+
+                splat_path = export_splats_dot_splat(
+                    res.splat_scene, Path(preset.out_dir) / "scene_splats.splat"
+                )
+                print(f"saved .splat       -> {splat_path}")
             res.splat_scene.release()
             return
         out_dir = Path(preset.out_dir)

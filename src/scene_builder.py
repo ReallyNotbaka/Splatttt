@@ -165,6 +165,13 @@ def _refine_multiview_depths_gpu(
         med_step = 0.20
     d_scale = max(1.0 if scene_type == "outdoor" else 0.60, 3.0 * med_step)
 
+    R_all = torch.from_numpy(
+        np.stack([p.r_wc for p in poses]).astype(np.float32)
+    ).to(dev)
+    T_all = torch.from_numpy(
+        np.stack([p.t_wc for p in poses]).astype(np.float32)
+    ).to(dev)
+
     with torch.no_grad():
         for count_idx, i in enumerate(valid_indices):
             if cancel_cb and (count_idx % 16 == 0) and cancel_cb():
@@ -188,61 +195,41 @@ def _refine_multiview_depths_gpu(
 
             d_i = _fetch_d(i)
             m_i = _fetch_m(i)
-            r_i = torch.from_numpy(poses[i].r_wc.astype(np.float32)).to(dev)
-            t_i = torch.from_numpy(poses[i].t_wc.astype(np.float32)).to(dev)
+            r_i = R_all[i]
+            t_i = T_all[i]
 
             pts_ci = torch.stack([rx_t * d_i, ry_t * d_i, d_i], dim=-1).view(-1, 3)
             pts_w = (pts_ci @ r_i.T) + t_i.unsqueeze(0)
 
-            ptscj_list = []
-            rji_list = []
-            grid_list = []
-            zproj_list = []
-            inside_list = []
-            dj_list = []
-            mj_list = []
+            nbr_t = torch.tensor(nbrs, dtype=torch.long, device=dev)
+            r_nbrs = R_all[nbr_t]
+            t_nbrs = T_all[nbr_t]
+            k_nbrs = len(nbrs)
 
-            for j in nbrs:
-                d_j = _fetch_d(j)
-                m_j = _fetch_m(j)
-                r_j = torch.from_numpy(poses[j].r_wc.astype(np.float32)).to(dev)
-                t_j = torch.from_numpy(poses[j].t_wc.astype(np.float32)).to(dev)
-
-                pts_cj = (pts_w - t_j.unsqueeze(0)) @ r_j
-                zj_proj = pts_cj[:, 2].view(h, w)
-                in_front = zj_proj > 0.25
-
-                uj = fx * (pts_cj[:, 0] / torch.clamp(pts_cj[:, 2], min=0.1)) + cx
-                vj = fy * (pts_cj[:, 1] / torch.clamp(pts_cj[:, 2], min=0.1)) + cy
-
-                grid = torch.stack(
-                    [((uj / (w - 1)) * 2.0 - 1.0).view(1, h, w), ((vj / (h - 1)) * 2.0 - 1.0).view(1, h, w)],
-                    dim=-1,
-                )
-                inside = (
-                    in_front
-                    & (uj.view(h, w) >= 2)
-                    & (uj.view(h, w) < w - 2)
-                    & (vj.view(h, w) >= 2)
-                    & (vj.view(h, w) < h - 2)
-                )
-
-                ptscj_list.append(pts_cj)
-                rji_list.append(r_j.T @ r_i)
-                grid_list.append(grid)
-                zproj_list.append(zj_proj)
-                inside_list.append(inside)
-                dj_list.append(d_j)
-                mj_list.append(m_j.float())
-
-            if not grid_list:
-                continue
-
-            # Batch neighbor sampling into single [K, 1, H, W] operations
-            k_nbrs = len(grid_list)
-            stacked_grids = torch.cat(grid_list, dim=0)
-            stacked_dj = torch.stack(dj_list, dim=0).unsqueeze(1)
-            stacked_mj = torch.stack(mj_list, dim=0).unsqueeze(1)
+            # Batched [K, H*W, 3] transform: identical maths, one GPU op.
+            pts_cj_all = torch.bmm(
+                pts_w.unsqueeze(0) - t_nbrs.unsqueeze(1), r_nbrs
+            )
+            zj_all = pts_cj_all[:, :, 2]
+            in_front = zj_all > 0.25
+            denom = torch.clamp(zj_all, min=0.1)
+            uj = fx * (pts_cj_all[:, :, 0] / denom) + cx
+            vj = fy * (pts_cj_all[:, :, 1] / denom) + cy
+            u_n = ((uj / (w - 1)) * 2.0 - 1.0).reshape(k_nbrs, h, w)
+            v_n = ((vj / (h - 1)) * 2.0 - 1.0).reshape(k_nbrs, h, w)
+            stacked_grids = torch.stack([u_n, v_n], dim=-1)
+            uj_hw, vj_hw = uj.reshape(k_nbrs, h, w), vj.reshape(k_nbrs, h, w)
+            stacked_inside = (
+                in_front.reshape(k_nbrs, h, w)
+                & (uj_hw >= 2)
+                & (uj_hw < w - 2)
+                & (vj_hw >= 2)
+                & (vj_hw < h - 2)
+            )
+            stacked_dj = torch.stack([_fetch_d(j) for j in nbrs], dim=0).unsqueeze(1)
+            stacked_mj = (
+                torch.stack([_fetch_m(j).float() for j in nbrs], dim=0).unsqueeze(1)
+            )
             stacked_cw = cw_t.view(1, 1, h, w).expand(k_nbrs, -1, -1, -1)
 
             zj_samps = F.grid_sample(
@@ -258,23 +245,21 @@ def _refine_multiview_depths_gpu(
                 stacked_cw, stacked_grids, mode="bilinear", padding_mode="zeros", align_corners=True
             ).squeeze(1)
 
-            stacked_zproj = torch.stack(zproj_list, dim=0)
-            stacked_inside = torch.stack(inside_list, dim=0)
-
-            dz = torch.abs(stacked_zproj - zj_samps)
+            dz = torch.abs(zj_all.reshape(k_nbrs, h, w) - zj_samps)
+            zproj_hw = zj_all.reshape(k_nbrs, h, w)
             if scene_type == "outdoor":
-                tol_agree = torch.clamp(0.035 * stacked_zproj, min=0.20, max=1.20)
-                tol_cov = torch.clamp(0.045 * stacked_zproj, min=0.25, max=1.50)
+                tol_agree = torch.clamp(0.035 * zproj_hw, min=0.20, max=1.20)
+                tol_cov = torch.clamp(0.045 * zproj_hw, min=0.25, max=1.50)
                 tol_viol = tol_cov
-                sig_blend = torch.clamp(0.018 * stacked_zproj, min=0.09, max=0.55)
-                is_covering = stacked_inside & mj_samps & (stacked_zproj <= (zj_samps + tol_cov))
+                sig_blend = torch.clamp(0.018 * zproj_hw, min=0.09, max=0.55)
+                is_covering = stacked_inside & mj_samps & (zproj_hw <= (zj_samps + tol_cov))
                 agree = stacked_inside & m_i.unsqueeze(0) & mj_samps & (dz < tol_agree)
-                free_space_viol = stacked_inside & mj_samps & (stacked_zproj < (zj_samps - tol_viol))
+                free_space_viol = stacked_inside & mj_samps & (zproj_hw < (zj_samps - tol_viol))
                 w_blend = cwj_samps * torch.exp(-((dz / sig_blend) ** 2))
             else:
-                is_covering = stacked_inside & mj_samps & (stacked_zproj <= (zj_samps + 0.25))
+                is_covering = stacked_inside & mj_samps & (zproj_hw <= (zj_samps + 0.25))
                 agree = stacked_inside & m_i.unsqueeze(0) & mj_samps & (dz < 0.20)
-                free_space_viol = stacked_inside & mj_samps & (stacked_zproj < (zj_samps - 0.22))
+                free_space_viol = stacked_inside & mj_samps & (zproj_hw < (zj_samps - 0.22))
                 w_blend = cwj_samps * torch.exp(-((dz / 0.09) ** 2))
 
             cover_count = torch.sum(is_covering.int(), dim=0)
@@ -284,37 +269,37 @@ def _refine_multiview_depths_gpu(
             w_agree = torch.where(agree, w_blend, torch.zeros_like(w_blend))
 
             # Exact 3D reprojection: transforms neighbor measurement back to camera i ray
-            dcand_list = []
-            for k in range(k_nbrs):
-                scale_k = zj_samps[k].view(-1, 1) / torch.clamp(zproj_list[k].view(-1, 1), min=0.15)
-                disp_j = ptscj_list[k] * (scale_k - 1.0)
-                disp_i = disp_j @ rji_list[k]
-                d_cand = torch.clamp(d_i + disp_i[:, 2].view(h, w), min=0.20)
-                dcand_list.append(d_cand)
-
-            stacked_dcand = torch.stack(dcand_list, dim=0)
+            scale_k = (zj_samps / torch.clamp(zproj_hw, min=0.15)).unsqueeze(-1)
+            disp_j = pts_cj_all.reshape(k_nbrs, h, w, 3) * (scale_k - 1.0)
+            rji_all = torch.matmul(r_nbrs.transpose(1, 2), r_i.unsqueeze(0))
+            disp_i = torch.einsum("khwc,kcd->khwd", disp_j, rji_all)
+            stacked_dcand = torch.clamp(
+                d_i.unsqueeze(0) + disp_i[:, :, :, 2], min=0.20
+            )
             z_num = d_i * cw_t + torch.sum(stacked_dcand * w_agree, dim=0)
             z_den = cw_t + torch.sum(w_agree, dim=0)
 
-            d_fused = (z_num / torch.clamp(z_den, min=1e-4)).cpu().numpy().astype(np.float32)
-            raw_fused_list.append((i, d_fused))
-
-            cov_np = cover_count.cpu().numpy()
-            agr_np = agree_count.cpu().numpy()
-            viol_np = viol_count.cpu().numpy()
+            d_fused = z_num / torch.clamp(z_den, min=1e-4)
             if len(valid_indices) >= 16:
                 if scene_type == "outdoor":
-                    mv_ok = (
-                        ((cov_np < 2) | ((cov_np < 5) & (agr_np >= 1)) | (agr_np >= 2))
-                        & (~((viol_np >= 5) & (viol_np > (agr_np * 2.5))))
+                    mv_ok_t = (
+                        ((cover_count < 2) | ((cover_count < 5) & (agree_count >= 1)) | (agree_count >= 2))
+                        & (~((viol_count >= 5) & (viol_count > (agree_count * 2.5))))
                     )
                 else:
-                    mv_ok = (
-                        ((cov_np < 2) | ((cov_np < 5) & (agr_np >= 1)) | (agr_np >= 2))
-                        & (~((viol_np >= 3) & (viol_np > (agr_np * 1.5))))
+                    mv_ok_t = (
+                        ((cover_count < 2) | ((cover_count < 5) & (agree_count >= 1)) | (agree_count >= 2))
+                        & (~((viol_count >= 3) & (viol_count > (agree_count * 1.5))))
                     )
             else:
-                mv_ok = np.ones((h, w), dtype=bool)
+                mv_ok_t = torch.ones((h, w), dtype=torch.bool, device=dev)
+
+            packed_out = torch.stack(
+                [d_fused, mv_ok_t.to(torch.float32)], dim=0
+            ).cpu().numpy()
+            d_fused_np = packed_out[0].astype(np.float32)
+            mv_ok = packed_out[1] > 0.5
+            raw_fused_list.append((i, d_fused_np))
 
             out_k = idx_to_sub[i] if is_sub else i
             clean_masks[out_k] = get_m(i) & mv_ok

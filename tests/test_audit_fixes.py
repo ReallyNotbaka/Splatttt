@@ -330,3 +330,133 @@ def test_align_selected_depths_drops_invalid_poses_without_sparse_obs():
     assert 13 not in keep
     assert len(keep) == 13
 
+
+# ---- Audit regression tests: 1.1 portrait rotation, 1.2 sparse_obs priors, 3.1 CLI ----
+
+
+def test_portrait_rotation_detection_matches_opencv_upright(tmp_path: Path):
+    import cv2
+    from src.video_ingest import _apply_rot, _detect_pyav_rotation_code
+
+    video = tmp_path / "portrait_probe.avi"
+    writer = cv2.VideoWriter(
+        str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (96, 64)
+    )
+    frame = np.zeros((64, 96, 3), dtype=np.uint8)
+    frame[:, :48] = (0, 0, 220)   # BGR red left
+    frame[:, 48:] = (220, 0, 0)   # BGR blue right
+    for _ in range(3):
+        writer.write(frame)
+    writer.release()
+
+    cap = cv2.VideoCapture(str(video))
+    ok, upright = cap.read()
+    cap.release()
+    assert ok
+
+    raw_coded = cv2.rotate(upright, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    class _Stream:
+        metadata = {"rotate": "90"}
+        side_data = []
+
+    code = _detect_pyav_rotation_code(video, _Stream(), raw_coded)
+    assert code == cv2.ROTATE_90_CLOCKWISE
+
+    corrected = _apply_rot(raw_coded, code)
+    assert corrected.shape == upright.shape
+    assert float(np.mean(np.abs(corrected.astype(np.float32) - upright))) < 1.0
+
+
+def test_build_3dgs_depth_priors_uses_sparse_obs_and_dedupes_dense():
+    from src.pipeline import VideoTo3DPipeline
+    from src.video_ingest import VideoFrame
+
+    pipe = VideoTo3DPipeline(device="cpu")
+    h, w = 48, 64
+    k_mat = np.array(
+        [[100.0, 0.0, w * 0.5], [0.0, 100.0, h * 0.5], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    n_frames = 8
+    poses = [
+        CameraPose(
+            r_wc=np.eye(3, dtype=np.float64),
+            t_wc=np.array([0.05 * i, 0.0, 0.0]),
+            valid=True,
+        )
+        for i in range(n_frames)
+    ]
+    frames = [
+        VideoFrame(
+            index=i,
+            timestamp=float(i),
+            rgb=np.full((h, w, 3), 128, dtype=np.uint8),
+            sharpness=10.0,
+        )
+        for i in range(n_frames)
+    ]
+
+    # Occluded far background cloud at 5 m.  Correct sparse_obs foreground
+    # measurements at 1 m must win over projecting this cloud.
+    uu, vv = np.meshgrid(np.linspace(4, w - 4, 16), np.linspace(4, h - 4, 16))
+    far_xyz = np.stack(
+        [
+            (uu.ravel() - w * 0.5) / 100.0 * 5.0,
+            (vv.ravel() - h * 0.5) / 100.0 * 5.0,
+            np.full(uu.size, 5.0),
+        ],
+        axis=-1,
+    ).astype(np.float32)
+
+    obs_uv = np.stack([uu.ravel(), vv.ravel()], axis=-1).astype(np.float32)
+    sparse_obs = {
+        i: (obs_uv.copy(), np.ones(len(obs_uv), dtype=np.float32))
+        for i in range(n_frames)
+    }
+
+    def _fake_est(frames, **_kw):
+        depths = [np.full((h, w), 1.0, dtype=np.float32) for _ in frames]
+        masks = [np.ones((h, w), dtype=bool) for _ in frames]
+        return depths, masks
+
+    pipe.depth_engine.estimate_depths = _fake_est
+    dense_xyz, dense_rgb, view_depths = pipe._build_3dgs_depth_priors(
+        frames=frames,
+        valid_idx=list(range(n_frames)),
+        poses=poses,
+        k_mat=k_mat,
+        k1_cal=0.0,
+        xyz=far_xyz,
+        edge_thresh=0.12,
+        scene_type="indoor",
+        target_device="cpu",
+        sparse_obs=sparse_obs,
+    )
+
+    assert view_depths is not None and len(view_depths) == n_frames
+    for i in range(n_frames):
+        med = float(np.median(view_depths[i][0]))
+        assert 0.95 <= med <= 1.05, f"view {i} depth skewed by occluded xyz: {med:.3f}"
+
+    assert dense_xyz is not None and dense_rgb is not None
+    # DA3 depth 1 m must win; the 5 m background cloud must not leak through.
+    assert float(np.percentile(dense_xyz[:, 2], 99)) < 2.0
+    # Voxel averaging merges overlapping view samples into unique positions.
+    assert len(np.unique(dense_xyz, axis=0)) == len(dense_xyz)
+
+
+def test_cli_recon_mode_override_applies_to_preset():
+    import argparse
+    from main import apply_cli_preset_overrides
+    from src.presets import Preset
+
+    args = argparse.Namespace(
+        max_frames=None,
+        out_dir=None,
+        scene_type=None,
+        max_anchors=None,
+        recon_mode="3dgs",
+    )
+    preset = apply_cli_preset_overrides(Preset(name="CliCheck"), args)
+    assert preset.recon_mode == "3dgs"

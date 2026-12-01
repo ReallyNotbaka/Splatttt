@@ -485,3 +485,49 @@ def test_align_selected_depths_interpolates_unanchored_scales():
     # Frame 1 (unanchored) is interpolated from its neighbors (0 and 2) rather than staying at 1.0
     assert med_d1 > 1.4
     assert abs(med_d1 - med_d0) < 0.1
+
+def test_texture_baker_refreshes_vertex_colors_and_fills_gutter():
+    verts, faces, norms, _cols, (frames, depths, masks, poses, intrinsics) = _two_tone_scene()
+    # Black fallback colours: any non-black texel must come from the baked
+    # atlas or its gutter dilation, making the gutter visible to the test.
+    cols = np.zeros((len(verts), 3), dtype=np.uint8)
+
+    v_uv, _f_uv, _n_uv, c_uv, uvs_gl, tex_rgb = bake_highres_uv_texture(
+        verts,
+        faces,
+        norms,
+        cols,
+        frames,
+        depths,
+        masks,
+        poses,
+        intrinsics,
+        fuse_indices=[0],
+        tex_size=256,
+        device="cpu",
+    )
+
+    top = [c for pos, c in zip(v_uv, c_uv) if pos[1] < -0.20]
+    bottom = [c for pos, c in zip(v_uv, c_uv) if pos[1] > 0.20]
+    assert len(top) >= 5 and len(bottom) >= 5
+    for colour in top:
+        assert colour[0] > 180 and colour[2] < 70, f"c_uv top not red: {colour}"
+    for colour in bottom:
+        assert colour[2] > 180 and colour[0] < 70, f"c_uv bottom not blue: {colour}"
+
+    # Gutter: non-black texels must extend outside the geometric UV island bbox.
+    size = tex_rgb.shape[0]
+    nb = tex_rgb.any(axis=-1)
+    ys, xs = np.nonzero(nb)
+    assert len(xs) > 0
+    u_px = uvs_gl[:, 0] * (size - 1)
+    v_px = (1.0 - uvs_gl[:, 1]) * (size - 1)
+    x_lo, x_hi = float(u_px.min()), float(u_px.max())
+    y_lo, y_hi = float(v_px.min()), float(v_px.max())
+    outside_bbox = (
+        (xs < x_lo - 0.5)
+        | (xs > x_hi + 0.5)
+        | (ys < y_lo - 0.5)
+        | (ys > y_hi + 0.5)
+    )
+    assert np.any(outside_bbox), "No gutter dilation detected outside UV islands"

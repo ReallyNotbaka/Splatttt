@@ -18,7 +18,7 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QRectF, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -448,6 +449,7 @@ class SplatViewportWidget(QWidget):
         self._last_drag_pos = None
         self._drag_mode: Optional[str] = None
         self._bg_color = QColor("#10141c")
+        self._outer_bg_color = QColor("#101216")
         self._pressed_keys: set[int] = set()
         self._key_mods = Qt.KeyboardModifier.NoModifier
 
@@ -460,9 +462,16 @@ class SplatViewportWidget(QWidget):
         self._key_fly_timer.setInterval(33)
         self._key_fly_timer.timeout.connect(self._tick_key_fly)
 
-    def set_background_hex(self, hex_color: str) -> None:
+    def set_background_hex(self, hex_color: str, outer_hex: Optional[str] = None) -> None:
         self._bg_color = QColor(hex_color)
+        if outer_hex is not None:
+            self._outer_bg_color = QColor(outer_hex)
         self.update()
+
+    def set_preview_hud(self, hud_text: str) -> None:
+        if self._splat_scene is None and self._qimage is not None:
+            self._preview_hud = hud_text
+            self.update()
 
     def set_preview_image(self, rgb: np.ndarray, hud_text: str = "Live 3DGS preview...") -> None:
         """Display a progressive RGB uint8 frame inside the 3DGS viewport while training runs."""
@@ -558,21 +567,45 @@ class SplatViewportWidget(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), self._outer_bg_color)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), 18.0, 18.0)
+        painter.setClipPath(clip)
         painter.fillRect(self.rect(), self._bg_color)
         if self._qimage is not None and not self._qimage.isNull():
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawImage(self.rect(), self._qimage)
+            if self._preview_hud is not None:
+                # Live training preview: preserve the rendered aspect ratio.
+                iw = max(1, self._qimage.width())
+                ih = max(1, self._qimage.height())
+                scale = min(self.width() / float(iw), self.height() / float(ih))
+                dw, dh = iw * scale, ih * scale
+                target = QRectF(
+                    (self.width() - dw) * 0.5,
+                    (self.height() - dh) * 0.5,
+                    dw,
+                    dh,
+                )
+                painter.drawImage(target, self._qimage)
+            else:
+                painter.drawImage(self.rect(), self._qimage)
             hud: Optional[str] = self._preview_hud
             if hud is None and self._splat_scene is not None:
                 n_gs = int(getattr(self._splat_scene, "final_splats", 0))
-                hud = f"3DGS CUDA  |  {n_gs:,} splats  |  {self._last_render_ms:.1f} ms"
+                hud = f"3DGS CUDA  ·  {n_gs:,} splats  ·  {self._last_render_ms:.1f} ms"
             if hud:
-                hud_w = QFontMetrics(painter.font()).horizontalAdvance(hud) + 20
+                hud_font = QFont(painter.font())
+                hud_font.setPixelSize(12)
+                hud_font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(hud_font)
+                hud_w = QFontMetrics(hud_font).horizontalAdvance(hud) + 24
+                hud_rect = QRectF(12.0, 12.0, float(hud_w), 26.0)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 0, 0, 145))
-                painter.drawRoundedRect(10, 10, hud_w, 26, 6, 6)
+                painter.setBrush(QColor(12, 14, 19, 175))
+                painter.drawRoundedRect(hud_rect, 13.0, 13.0)
                 painter.setPen(QColor(235, 240, 248))
-                painter.drawText(20, 27, hud)
+                painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, hud)
 
     def _tick_key_fly(self) -> None:
         if self._splat_scene is None or not self._pressed_keys:
@@ -972,46 +1005,46 @@ class Native3DWindow(QMainWindow):
         page_studio = QWidget()
         ps_layout = QVBoxLayout(page_studio)
         ps_layout.setContentsMargins(0, 0, 12, 8)
-        ps_layout.setSpacing(10)
+        ps_layout.setSpacing(8)
 
         # Video Input Card
         card_vid = QFrame()
         card_vid.setObjectName("m3Card")
         cv_layout = QVBoxLayout(card_vid)
-        cv_layout.setContentsMargins(14, 12, 14, 12)
-        cv_layout.setSpacing(8)
-
-        lbl_vtitle = QLabel("Video Source")
-        lbl_vtitle.setObjectName("m3SectionTitle")
-        cv_layout.addWidget(lbl_vtitle)
+        cv_layout.setContentsMargins(12, 10, 12, 10)
+        cv_layout.setSpacing(6)
 
         self.preview_widget = M3VideoPreview()
         self.preview_widget.clicked.connect(self.pick_video_file)
         cv_layout.addWidget(self.preview_widget)
 
-        self.video_info_lbl = QLabel(
-            "No video loaded. Drop a video file, click to browse, or generate a demo."
-        )
+        self.video_info_lbl = QLabel("Drop a video or 3D scene to begin")
         self.video_info_lbl.setObjectName("m3Muted")
         self.video_info_lbl.setWordWrap(True)
         cv_layout.addWidget(self.video_info_lbl)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.open_btn = M3Button("Open video / 3D", variant="tonal", icon_name="folder", height=36)
+        btn_row.setSpacing(6)
+        self.open_btn = M3Button("Open", variant="tonal", icon_name="folder", height=32)
         self.open_btn.setToolTip("Open a video (.mp4/.mov/...) or saved 3D scene (.ply/.glb/.obj/.npz)")
         self.open_btn.clicked.connect(self.pick_video_file)
         btn_row.addWidget(self.open_btn, stretch=1)
 
-        self.demo_btn = M3Button("Demo scene", variant="outlined", icon_name="sparkle", height=36)
+        self.demo_btn = M3Button("Demo", variant="outlined", icon_name="sparkle", height=32)
+        self.demo_btn.setToolTip("Generate and load a synthetic demo courtyard clip")
         self.demo_btn.clicked.connect(self.make_and_load_demo)
         btn_row.addWidget(self.demo_btn, stretch=1)
         cv_layout.addLayout(btn_row)
 
-        # Inline Frame Scrubber inside Card 1
+        # Inline Frame Scrubber (shown once a video or scene is loaded)
+        self._kf_scrubber_box = QWidget()
+        kf_box_layout = QVBoxLayout(self._kf_scrubber_box)
+        kf_box_layout.setContentsMargins(0, 2, 0, 0)
+        kf_box_layout.setSpacing(2)
+
         kf_top = QHBoxLayout()
-        lbl_kftitle = QLabel("Frame preview")
-        lbl_kftitle.setObjectName("m3SectionTitle")
+        lbl_kftitle = QLabel("Frame")
+        lbl_kftitle.setObjectName("m3Muted")
         kf_top.addWidget(lbl_kftitle)
         kf_top.addStretch(1)
 
@@ -1019,12 +1052,14 @@ class Native3DWindow(QMainWindow):
         self.kf_lbl.setObjectName("m3ValuePill")
         self.kf_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         kf_top.addWidget(self.kf_lbl)
-        cv_layout.addLayout(kf_top)
+        kf_box_layout.addLayout(kf_top)
 
         self.kf_slider = M3ExpressiveSlider()
         self.kf_slider.setRange(0, 0)
         self.kf_slider.valueChanged.connect(self.on_keyframe_scrub)
-        cv_layout.addWidget(self.kf_slider)
+        kf_box_layout.addWidget(self.kf_slider)
+        self._kf_scrubber_box.setVisible(False)
+        cv_layout.addWidget(self._kf_scrubber_box)
 
         ps_layout.addWidget(card_vid)
 
@@ -1032,27 +1067,28 @@ class Native3DWindow(QMainWindow):
         card_setup = QFrame()
         card_setup.setObjectName("m3Card")
         csetup_layout = QVBoxLayout(card_setup)
-        csetup_layout.setContentsMargins(14, 12, 14, 12)
-        csetup_layout.setSpacing(8)
+        csetup_layout.setContentsMargins(12, 10, 12, 10)
+        csetup_layout.setSpacing(6)
 
         lbl_stitle = QLabel("Quick Setup")
         lbl_stitle.setObjectName("m3SectionTitle")
         csetup_layout.addWidget(lbl_stitle)
 
         preset_row = QHBoxLayout()
-        preset_row.addWidget(QLabel("Preset:"))
+        preset_row.setSpacing(8)
+        preset_row.addWidget(QLabel("Preset"))
         self.preset_combo = M3ComboBox()
         self._refresh_preset_combo_items()
         self.preset_combo.currentIndexChanged.connect(self._on_preset_picked)
         preset_row.addWidget(self.preset_combo, stretch=1)
         csetup_layout.addLayout(preset_row)
 
-        lbl_engine = QLabel("Reconstruction mode:")
+        lbl_engine = QLabel("Mode")
         lbl_engine.setObjectName("m3Muted")
         csetup_layout.addWidget(lbl_engine)
 
         self.recon_mode_combo = M3ConnectedGroup(
-            ["Surface Mesh (TSDF)", "3DGS Splats"],
+            ["Mesh (TSDF)", "3DGS Splats"],
             data=["tsdf", "3dgs"],
         )
         if not self._gsplat_avail and len(self.recon_mode_combo._buttons) > 1:
@@ -1060,17 +1096,22 @@ class Native3DWindow(QMainWindow):
             self.recon_mode_combo._buttons[1].setToolTip("Requires gsplat CUDA backend")
         csetup_layout.addWidget(self.recon_mode_combo)
 
-        lbl_depth = QLabel("Depth model:")
+        self._depth_model_box = QWidget()
+        depth_box_layout = QVBoxLayout(self._depth_model_box)
+        depth_box_layout.setContentsMargins(0, 0, 0, 0)
+        depth_box_layout.setSpacing(4)
+        lbl_depth = QLabel("Depth model")
         lbl_depth.setObjectName("m3Muted")
-        csetup_layout.addWidget(lbl_depth)
+        depth_box_layout.addWidget(lbl_depth)
 
         self.depth_model_combo = M3ConnectedGroup(
             ["Large", "Base", "Small"],
             data=["large", "base", "small"],
         )
-        csetup_layout.addWidget(self.depth_model_combo)
+        depth_box_layout.addWidget(self.depth_model_combo)
+        csetup_layout.addWidget(self._depth_model_box)
 
-        lbl_scene = QLabel("Scene profile:")
+        lbl_scene = QLabel("Scene")
         lbl_scene.setObjectName("m3Muted")
         csetup_layout.addWidget(lbl_scene)
 
@@ -1340,6 +1381,16 @@ class Native3DWindow(QMainWindow):
         out_row.addWidget(self.browse_dir_btn)
         cexp_layout.addLayout(out_row)
 
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(6)
+        self.use_cache_chk = M3Switch("Use stage cache")
+        self.use_cache_chk.setChecked(True)
+        cache_row.addWidget(self.use_cache_chk, stretch=1)
+        self.clear_cache_btn = M3Button("Clear cache", variant="outlined", height=32)
+        self.clear_cache_btn.clicked.connect(self._on_clear_cache)
+        cache_row.addWidget(self.clear_cache_btn)
+        cexp_layout.addLayout(cache_row)
+
         lbl_auto = QLabel("Automatic export:")
         lbl_auto.setObjectName("m3Muted")
         cexp_layout.addWidget(lbl_auto)
@@ -1456,30 +1507,36 @@ class Native3DWindow(QMainWindow):
         # Row 1: Loading Indicator + Status Stack + Timer Pill
         deck_top_row = QHBoxLayout()
         deck_top_row.setSpacing(10)
-        deck_top_row.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.loading_indicator = M3LoadingIndicator(size=44, contained=True)
-        deck_top_row.addWidget(self.loading_indicator)
+        self.loading_indicator = M3LoadingIndicator(size=42, contained=True)
+        deck_top_row.addWidget(self.loading_indicator, alignment=Qt.AlignmentFlag.AlignTop)
 
         status_vbox = QVBoxLayout()
-        status_vbox.setSpacing(2)
+        status_vbox.setSpacing(3)
+        stage_row = QHBoxLayout()
+        stage_row.setContentsMargins(0, 0, 0, 0)
+        stage_row.setSpacing(6)
+
         self.stage_pill = QLabel("Ready")
         self.stage_pill.setObjectName("m3StageChip")
         self.stage_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        status_vbox.addWidget(self.stage_pill, alignment=Qt.AlignmentFlag.AlignLeft)
-
-        self.status_lbl = QLabel("Waiting to start")
-        self.status_lbl.setObjectName("m3Muted")
-        self.status_lbl.setWordWrap(True)
-        status_vbox.addWidget(self.status_lbl)
-        deck_top_row.addLayout(status_vbox, stretch=1)
+        stage_row.addWidget(self.stage_pill, alignment=Qt.AlignmentFlag.AlignLeft)
+        stage_row.addStretch(1)
 
         self.timer_lbl = QLabel("00.0s")
         self.timer_lbl.setObjectName("m3TimerPill")
         self.timer_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.timer_lbl.setFixedHeight(28)
+        self.timer_lbl.setFixedHeight(24)
         self.timer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        deck_top_row.addWidget(self.timer_lbl, alignment=Qt.AlignmentFlag.AlignTop)
+        stage_row.addWidget(self.timer_lbl)
+        status_vbox.addLayout(stage_row)
+
+        self.status_lbl = QLabel("Waiting to start")
+        self.status_lbl.setObjectName("m3Muted")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        status_vbox.addWidget(self.status_lbl)
+        deck_top_row.addLayout(status_vbox, stretch=1)
         deck_layout.addLayout(deck_top_row)
 
         # Row 2: M3 Wavy Progress Bar
@@ -1488,19 +1545,19 @@ class Native3DWindow(QMainWindow):
         self.prog_bar.setValue(0)
         deck_layout.addWidget(self.prog_bar)
 
-        # Row 3: Action Buttons
+        # Row 3: Single Stateful Action Pill (Build <-> Stop)
         deck_btns = QHBoxLayout()
         deck_btns.setSpacing(8)
         self.build_btn = M3Button("Build 3D scene", variant="filled", icon_name="play", height=40)
         self.build_btn.clicked.connect(self.start_reconstruction)
         deck_btns.addWidget(self.build_btn, stretch=1)
 
-        self.cancel_btn = M3Button("Stop", variant="error_tonal", icon_name="stop", height=40)
-        self.cancel_btn.setFixedWidth(92)
+        self.cancel_btn = M3Button("Stop build", variant="error_tonal", icon_name="stop", height=40)
         self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
         self.cancel_btn.setToolTip("Cancel current reconstruction")
         self.cancel_btn.clicked.connect(self.request_cancel)
-        deck_btns.addWidget(self.cancel_btn)
+        deck_btns.addWidget(self.cancel_btn, stretch=1)
         deck_layout.addLayout(deck_btns)
 
         inspector_layout.addWidget(self.build_deck)
@@ -1518,22 +1575,33 @@ class Native3DWindow(QMainWindow):
         toolbar_frame = QFrame()
         toolbar_frame.setObjectName("m3Toolbar")
         toolbar_layout = QHBoxLayout(toolbar_frame)
-        toolbar_layout.setContentsMargins(12, 6, 12, 6)
+        toolbar_layout.setContentsMargins(10, 6, 10, 6)
         toolbar_layout.setSpacing(10)
 
-        self.mode_combo = M3ConnectedGroup(["Point Cloud", "Surface Mesh", "Hybrid"])
+        self._tsdf_toolbar_group = QWidget()
+        tsdf_tb_layout = QHBoxLayout(self._tsdf_toolbar_group)
+        tsdf_tb_layout.setContentsMargins(0, 0, 0, 0)
+        tsdf_tb_layout.setSpacing(10)
+
+        self.mode_combo = M3ConnectedGroup(["Points", "Mesh", "Hybrid"])
         self.mode_combo.currentIndexChanged.connect(self.refresh_3d_actors)
-        toolbar_layout.addWidget(self.mode_combo)
+        tsdf_tb_layout.addWidget(self.mode_combo)
 
         self.dollhouse_chk = M3Switch("Dollhouse")
         self.dollhouse_chk.setChecked(True)
         self.dollhouse_chk.toggled.connect(self.refresh_3d_actors)
-        toolbar_layout.addWidget(self.dollhouse_chk)
+        tsdf_tb_layout.addWidget(self.dollhouse_chk)
 
         self.frustums_chk = M3Switch("Cameras")
         self.frustums_chk.setChecked(False)
         self.frustums_chk.toggled.connect(self.refresh_3d_actors)
-        toolbar_layout.addWidget(self.frustums_chk)
+        tsdf_tb_layout.addWidget(self.frustums_chk)
+        toolbar_layout.addWidget(self._tsdf_toolbar_group)
+
+        self._vp_mode_chip = QLabel("3DGS Splats")
+        self._vp_mode_chip.setObjectName("m3GpuChip")
+        self._vp_mode_chip.setVisible(False)
+        toolbar_layout.addWidget(self._vp_mode_chip)
 
         toolbar_layout.addStretch(1)
 
@@ -1570,6 +1638,7 @@ class Native3DWindow(QMainWindow):
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setCollapsible(0, False)
         self.main_splitter.setSizes([415, 965])
+        self._on_recon_mode_changed()
 
         self._apply_theme("graphite_cobalt")
         self._apply_edl_toggle(self.edl_chk.isChecked())
@@ -1734,6 +1803,8 @@ class Native3DWindow(QMainWindow):
     def _on_recon_mode_changed(self, *_args):
         is_3dgs = str(self.recon_mode_combo.currentData() or "tsdf") == "3dgs"
         self.depth_model_combo.setEnabled(not is_3dgs)
+        if hasattr(self, "_depth_model_box"):
+            self._depth_model_box.setVisible(not is_3dgs)
         for ctrl in ("max_dim_spin", "point_stride_spin", "mesh_stride_spin", "edge_thresh_spin"):
             w = getattr(self, ctrl, None)
             if w is not None:
@@ -1745,7 +1816,23 @@ class Native3DWindow(QMainWindow):
                 )
         if not self._gsplat_avail and len(self.recon_mode_combo._buttons) > 1:
             self.recon_mode_combo._buttons[1].setEnabled(False)
+        for chk_name in ("auto_glb_chk", "auto_obj_chk"):
+            chk = getattr(self, chk_name, None)
+            if chk is not None:
+                chk.setEnabled(not is_3dgs)
+        if self.current_result is None and hasattr(self, "_tsdf_toolbar_group"):
+            self._tsdf_toolbar_group.setVisible(not is_3dgs)
+            if hasattr(self, "_vp_mode_chip"):
+                self._vp_mode_chip.setVisible(is_3dgs)
         self._update_active_model_lbl()
+
+    def _on_clear_cache(self):
+        from src.stage_cache import StageCache
+
+        out_dir = Path(self.out_dir_edit.text().strip() or "outputs")
+        removed = StageCache(out_dir).clear()
+        if hasattr(self, "statusBar"):
+            self.statusBar().showMessage(f"Cleared {removed} cached stage folder(s)", 4000)
 
     def _update_active_model_lbl(self, *args):
         if str(self.recon_mode_combo.currentData() or "tsdf") == "3dgs":
@@ -1759,17 +1846,17 @@ class Native3DWindow(QMainWindow):
 
                 gs_cfg = resolve_gsplat_preset(preset_name)
                 self.active_model_lbl.setText(
-                    f"3DGS AbsGS - {gs_cfg.name} ({gs_cfg.cap_max // 1000}k splats, "
-                    f"{gs_cfg.steps} steps, {gs_cfg.max_dim}px)"
+                    f"AbsGS {gs_cfg.name} · {gs_cfg.cap_max // 1000}k cap · "
+                    f"{gs_cfg.steps:,} steps · {gs_cfg.max_dim}px"
                 )
             except Exception:
-                self.active_model_lbl.setText("3DGS AbsGS CUDA (DA3 & TSDF bypassed)")
+                self.active_model_lbl.setText("3DGS AbsGS CUDA (DA3 depth priors)")
             return
 
         stype = str(self.scene_type_combo.currentData() or "indoor").capitalize()
         model_size = str(self.depth_model_combo.currentData() or "large").lower()
         if model_size == "large":
-            self.active_model_lbl.setText(f"Depth-Anything-3 Base / Hi-Res 644px ({stype})")
+            self.active_model_lbl.setText(f"Depth-Anything-3 Large 1.1 / 644px ({stype})")
         elif model_size == "base":
             self.active_model_lbl.setText(f"Depth-Anything-3 Base / 504px ({stype})")
         else:
@@ -1830,7 +1917,7 @@ class Native3DWindow(QMainWindow):
         except Exception:
             pass
         if hasattr(self, "splat_viewport"):
-            self.splat_viewport.set_background_hex(pal.vp_bottom)
+            self.splat_viewport.set_background_hex(pal.vp_bottom, outer_hex=pal.surface)
 
     def _apply_edl_toggle(self, enabled: bool):
         try:
@@ -2046,6 +2133,10 @@ class Native3DWindow(QMainWindow):
 
         dur = total / max(fps, 1.0)
         self.current_video_total_frames = total
+        if hasattr(self, "start_sec_spin"):
+            self.start_sec_spin.set_slider_max(max(5.0, dur))
+        if hasattr(self, "end_sec_spin"):
+            self.end_sec_spin.set_slider_max(max(5.0, dur))
         if total >= 4:
             self.max_frames_spin.setRange(4, max(4, total))
             self.max_frames_spin.set_slider_max(min(500, max(64, total)))
@@ -2064,8 +2155,10 @@ class Native3DWindow(QMainWindow):
             self.kf_slider.setValue(0)
             self.kf_slider.blockSignals(False)
             self.kf_lbl.setText(f"1 / {total}")
+        if hasattr(self, "_kf_scrubber_box"):
+            self._kf_scrubber_box.setVisible(total > 0)
         self.video_info_lbl.setText(
-            f"{path.name} ({dur:.1f}s, {total:,} frames @ {fps:.1f} fps, {w}x{h})"
+            f"{path.name}  ·  {dur:.1f}s  ·  {w}×{h} @ {fps:.0f}fps"
         )
         if ok and bgr is not None:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -2102,7 +2195,9 @@ class Native3DWindow(QMainWindow):
         self._active_build_mode = preset.recon_mode
 
         self.build_btn.setEnabled(False)
+        self.build_btn.setVisible(False)
         self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setVisible(True)
         self.open_btn.setEnabled(False)
         self.demo_btn.setEnabled(False)
         self.prog_bar.setValue(2)
@@ -2131,7 +2226,7 @@ class Native3DWindow(QMainWindow):
             self._set_viewport_mode(True)
             self.splat_viewport.set_preview_image(
                 self._last_preview_rgb if self._last_preview_rgb is not None else np.zeros((270, 480, 3), dtype=np.uint8),
-                hud_text="Preparing 3DGS views...",
+                hud_text="Scanning video  ·  2%",
             )
 
         self.worker = ReconstructWorker(
@@ -2167,11 +2262,17 @@ class Native3DWindow(QMainWindow):
             milestone_txt = "Matching GPU features, anchor SfM & chained bidirectional 3D-PnP..."
         elif self._active_build_mode == "3dgs":
             if frac < 0.62:
+                stage_key = "Depth priors"
+                milestone_txt = "Estimating DA3 depth priors & multi-view dense point seed..."
+            elif frac < 0.67:
                 stage_key = "Decoding 3DGS views"
                 milestone_txt = "Decoding high-res training views via PyAV NVDEC..."
-            elif frac < 1.0:
+            elif frac < 0.97:
                 stage_key = "Training 3DGS"
-                milestone_txt = "Training 3D Gaussian Splats (AbsGS CUDA) & exporting scene_splats.ply..."
+                milestone_txt = "Training 3D Gaussian Splats (AbsGS CUDA)..."
+            elif frac < 1.0:
+                stage_key = "Exporting 3DGS"
+                milestone_txt = "Exporting scene_splats.ply..."
             else:
                 stage_key = "Complete"
                 milestone_txt = ""
@@ -2186,6 +2287,8 @@ class Native3DWindow(QMainWindow):
             milestone_txt = ""
 
         self.stage_pill.setText(stage_key)
+        if self._active_build_mode == "3dgs" and hasattr(self, "splat_viewport"):
+            self.splat_viewport.set_preview_hud(f"{stage_key}  ·  {int(round(frac * 100))}%")
         if stage_key != self._last_logged_stage and milestone_txt:
             self._last_logged_stage = stage_key
             self._log_milestone(milestone_txt)
@@ -2211,7 +2314,9 @@ class Native3DWindow(QMainWindow):
         self.elapsed_timer.stop()
         self.timer_lbl.setText(f"{elapsed:04.1f}s")
         self.build_btn.setEnabled(True)
+        self.build_btn.setVisible(True)
         self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
         self.open_btn.setEnabled(True)
         self.demo_btn.setEnabled(True)
         self.prog_bar.setValue(100)
@@ -2243,7 +2348,9 @@ class Native3DWindow(QMainWindow):
         self.loading_indicator.stop()
         self.elapsed_timer.stop()
         self.build_btn.setEnabled(True)
+        self.build_btn.setVisible(True)
         self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
         self.open_btn.setEnabled(True)
         self.demo_btn.setEnabled(True)
         if "cancel" in err.lower():
@@ -2285,6 +2392,10 @@ class Native3DWindow(QMainWindow):
     def _set_viewport_mode(self, is_3dgs: bool):
         self.viewport_stack.setCurrentIndex(1 if is_3dgs else 0)
         tsdf_enabled = not is_3dgs
+        if hasattr(self, "_tsdf_toolbar_group"):
+            self._tsdf_toolbar_group.setVisible(tsdf_enabled)
+        if hasattr(self, "_vp_mode_chip"):
+            self._vp_mode_chip.setVisible(is_3dgs)
         for w in (
             self.mode_combo,
             self.dollhouse_chk,
@@ -2315,6 +2426,8 @@ class Native3DWindow(QMainWindow):
 
         self.current_result = result
         n_kf = len(result.video_data.frames)
+        if hasattr(self, "_kf_scrubber_box"):
+            self._kf_scrubber_box.setVisible(n_kf > 0)
         self.kf_slider.blockSignals(True)
         self.kf_slider.setRange(0, max(0, n_kf - 1))
         self.kf_slider.setValue(0)
@@ -2874,7 +2987,13 @@ class Native3DWindow(QMainWindow):
         if self.viewport_stack.currentIndex() == 1 and splat_sc is not None and _safe_is_gsplat_available():
             from src.gsplat_engine import render_view
 
-            rw, rh = 1280, 720
+            fsz = getattr(self.current_result.scene, "frame_size", None) or (1280, 720)
+            fw, fh = max(2, int(fsz[0])), max(2, int(fsz[1]))
+            fit = 1280.0 / float(max(fw, fh))
+            rw = max(2, int(round(fw * fit)))
+            rh = max(2, int(round(fh * fit)))
+            rw -= rw % 2
+            rh -= rh % 2
             cam = self.splat_viewport.camera
             orig_yaw = float(cam.yaw)
             orig_pitch = float(cam.pitch)

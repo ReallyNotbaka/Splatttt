@@ -60,6 +60,34 @@ def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.nd
             pcd = o3d.io.read_point_cloud(str(p))
             if len(pcd.points) > 0:
                 pts = np.asarray(pcd.points, dtype=np.float64)
+                if ext == ".ply":
+                    # 3DGS PLYs are points with an opacity property. Drop
+                    # near-transparent splats so precision/F-score measures
+                    # visible surfaces instead of translucent haze.
+                    try:
+                        with p.open("rb") as fh:
+                            head = fh.read(65536)
+                        if b"property float opacity" in head:
+                            from src.gsplat_engine import load_splats_ply
+
+                            scene, _, _, _ = load_splats_ply(p, device="cpu")
+                            opac = (
+                                scene.opacities.detach()
+                                .cpu()
+                                .numpy()
+                                .reshape(-1)
+                                .astype(np.float64)
+                            )
+                            scene.release()
+                            if len(opac) == len(pts):
+                                alpha = 1.0 / (
+                                    1.0 + np.exp(-np.clip(opac, -20.0, 20.0))
+                                )
+                                keep = alpha >= 0.10
+                                if int(keep.sum()) >= 32:
+                                    pts = pts[keep]
+                    except Exception:
+                        pass
         except Exception:
             pts = None
 

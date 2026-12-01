@@ -884,3 +884,98 @@ def test_train_3dgs_scene_exposure_holdout_val_psnr_and_preview():
 
 
 
+
+def test_load_splats_ply_sh_degree_1_roundtrip(tmp_path: Path):
+    from src.gsplat_engine import load_splats_ply
+
+    n_pts = 6
+    means = torch.randn((n_pts, 3), dtype=torch.float32) * 0.2
+    quats = torch.tile(
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32), (n_pts, 1)
+    )
+    scales = torch.full((n_pts, 3), -2.0, dtype=torch.float32)
+    opacities = torch.full((n_pts,), 1.0, dtype=torch.float32)
+    sh0 = torch.randn((n_pts, 1, 3), dtype=torch.float32) * 0.1
+    shN = torch.zeros((n_pts, 3, 3), dtype=torch.float32)
+    shN[:, 0, :] = 0.35  # non-zero degree-1 band; SH2 stays zero
+
+    sc = SplatScene(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        sh0=sh0,
+        shN=shN,
+        sh_degree=1,
+        scene_scale=1.0,
+        init_splats=n_pts,
+        final_splats=n_pts,
+    )
+    ply_p = export_splats_ply(sc, tmp_path / "degree1.ply", save_meta=False)
+    assert not (tmp_path / "degree1.splatmeta.npz").exists()
+
+    loaded = load_splats_ply(ply_p, device="cpu")
+    loaded_sc = loaded[0]
+    assert loaded_sc.sh_degree == 1
+    assert loaded_sc.shN.shape == (n_pts, 3, 3)
+    np.testing.assert_allclose(
+        loaded_sc.shN[:, 0, :].cpu().numpy(), 0.35, atol=1e-6
+    )
+    loaded_sc.release()
+
+
+@pytest.mark.skipif(not is_gsplat_available(), reason="gsplat CUDA backend unavailable")
+def test_train_3dgs_scene_prunes_to_cap_max_near_cap():
+    width, height = 64, 64
+    k_mat = np.array(
+        [[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    poses, images, c2ws, viewmats = [], [], [], []
+    for i in range(10):
+        ang = 2.0 * np.pi * i / 10.0
+        eye = np.array([2.0 * np.cos(ang), 0.0, 2.0 * np.sin(ang)], dtype=np.float32)
+        fwd = -eye / np.linalg.norm(eye)
+        right = np.cross(fwd, np.array([0.0, -1.0, 0.0], dtype=np.float32))
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        r_wc = np.stack([right, down, fwd], axis=1).astype(np.float64)
+        poses.append(CameraPose(r_wc=r_wc, t_wc=eye.astype(np.float64), valid=True))
+        c2w = np.eye(4, dtype=np.float32)
+        c2w[:3, :3] = r_wc.astype(np.float32)
+        c2w[:3, 3] = eye
+        c2ws.append(c2w)
+        viewmats.append(np.linalg.inv(c2w))
+        images.append(np.full((height, width, 3), 128, dtype=np.uint8))
+
+    views = TrainingViews(
+        images=images,
+        c2ws=np.stack(c2ws, axis=0),
+        viewmats=np.stack(viewmats, axis=0),
+        K=k_mat,
+        width=width,
+        height=height,
+        frame_indices=list(range(10)),
+    )
+    rng = np.random.default_rng(31)
+    xyz = rng.uniform(-0.4, 0.4, size=(1200, 3)).astype(np.float32)
+    rgb = np.full((1200, 3), 128, dtype=np.uint8)
+    cap_max = 1000
+
+    scene = train_3dgs_scene(
+        views=views,
+        xyz=xyz,
+        rgb=rgb,
+        poses=poses,
+        steps=12,
+        cap_max=cap_max,
+        packed=True,
+        refine_start_iter=2,
+        refine_stop_iter=10,
+        refine_every=4,
+    )
+    assert scene.final_splats <= cap_max
+    assert scene.means.shape[0] <= cap_max
+    assert scene.final_splats <= 1200
+    assert torch.isfinite(scene.means).all()
+    scene.release()

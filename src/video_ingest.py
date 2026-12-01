@@ -2,6 +2,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import time
 from typing import Callable, List, Optional
 import cv2
@@ -23,6 +24,96 @@ def _open_pyav_video(path: Path | str, use_hw: bool = True):
     container = av.open(str(path))
     container.streams.video[0].thread_type = "AUTO"
     return container
+
+
+_ROTATION_CODES = (
+    None,
+    cv2.ROTATE_90_CLOCKWISE,
+    cv2.ROTATE_180,
+    cv2.ROTATE_90_COUNTERCLOCKWISE,
+)
+
+
+def _apply_rot(bgr: np.ndarray, rot_code: Optional[int]) -> np.ndarray:
+    """Apply an OpenCV rotation constant to a BGR frame (no-op when ``None``)."""
+    if rot_code is None:
+        return bgr
+    return cv2.rotate(bgr, rot_code)
+
+
+def _detect_pyav_rotation_code(
+    path: Path | str,
+    stream,
+    sample_bgr: np.ndarray,
+) -> Optional[int]:
+    """Return the ``cv2.ROTATE_*`` code that matches OpenCV's upright frame 0.
+
+    PyAV decodes the raw coded frame while OpenCV silently applies the MP4/MOV
+    display matrix.  When rotation metadata exists (or the coded aspect is
+    transposed relative to OpenCV) we probe a single OpenCV frame and pick the
+    candidate rotation with the lowest L1 difference.  Returns ``None`` when no
+    rotation is needed.
+    """
+    if sample_bgr is None or sample_bgr.ndim != 3:
+        return None
+    sh, sw = sample_bgr.shape[:2]
+
+    meta = getattr(stream, "metadata", None) or {}
+    has_meta_rot = False
+    try:
+        if meta.get("rotate") not in (None, "", "0"):
+            has_meta_rot = True
+    except Exception:
+        pass
+    try:
+        for sd in getattr(stream, "side_data", None) or []:
+            if isinstance(sd, dict) and (
+                sd.get("rotation") not in (None, 0)
+                or sd.get("displaymatrix") not in (None, "")
+            ):
+                has_meta_rot = True
+                break
+    except Exception:
+        pass
+
+    cap = cv2.VideoCapture(str(path))
+    try:
+        ok, probe = cap.read()
+    finally:
+        cap.release()
+    if not ok or probe is None:
+        # Metadata alone cannot distinguish 90 vs 270; use a safe default.
+        if has_meta_rot:
+            try:
+                rot_deg = int(float(meta.get("rotate", 0))) % 360
+            except Exception:
+                rot_deg = 0
+            return {
+                90: cv2.ROTATE_90_CLOCKWISE,
+                180: cv2.ROTATE_180,
+                270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+            }.get(rot_deg)
+        return None
+
+    oh, ow = probe.shape[:2]
+    transposed = (sw, sh) == (oh, ow)
+    if not has_meta_rot and not transposed:
+        return None
+
+    target = cv2.resize(probe, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+    best_code: Optional[int] = None
+    best_err = float("inf")
+    for code in _ROTATION_CODES:
+        cand = _apply_rot(sample_bgr, code)
+        ch, cw = cand.shape[:2]
+        # Prefer candidates whose upright shape matches OpenCV's probe.
+        shape_penalty = 0.0 if (cw, ch) == (ow, oh) else 1e6
+        small = cv2.resize(cand, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+        err = float(np.mean(np.abs(small - target))) + shape_penalty
+        if err < best_err:
+            best_err = err
+            best_code = code
+    return best_code
 
 
 def _pyav_decode_targets(
@@ -53,6 +144,8 @@ def _pyav_decode_targets(
         frame_iter = None
         last_sec: Optional[float] = None
         est_gop_sec: float = 0.0
+        rot_code: Optional[int] = None
+        rot_checked = False
 
         for count_i, f_target in enumerate(target_frames):
             if cancel_cb and cancel_cb():
@@ -93,9 +186,22 @@ def _pyav_decode_targets(
             if frame is None:
                 continue
 
-            rgb = frame.reformat(
-                width=out_w, height=out_h, format="rgb24", interpolation="AREA"
-            ).to_ndarray()
+            try:
+                bgr = frame.to_ndarray(format="bgr24")
+            except Exception:
+                bgr = frame.reformat(
+                    width=out_w, height=out_h, format="bgr24", interpolation="AREA"
+                ).to_ndarray()
+            if not rot_checked:
+                try:
+                    rot_code = _detect_pyav_rotation_code(path, stream, bgr)
+                except Exception:
+                    rot_code = None
+                rot_checked = True
+            bgr = _apply_rot(bgr, rot_code)
+            if (bgr.shape[1], bgr.shape[0]) != (out_w, out_h):
+                bgr = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
             actual_ts = float(frame.time) if frame.time is not None else target_sec
             actual_rel = max(0.0, actual_ts - stream_start)
@@ -133,55 +239,6 @@ def _pyav_decode_targets(
             pass
 
 
-def _decode_frames_pyav(
-    path: Path | str,
-    start_frame: int,
-    end_frame: int,
-    scan_stride: int,
-    out_w: int,
-    out_h: int,
-    fps: float,
-    progress_cb: Optional[Callable[[float, str], None]] = None,
-    cancel_cb: Optional[Callable[[], bool]] = None,
-) -> Optional[List[tuple[int, float, np.ndarray, np.ndarray, float]]]:
-    """Decode sparse target frames with PyAV GOP-aware keyframe seeking.
-
-    Hardware (NVDEC) is tried first, then multi-threaded CPU decode.  Returns
-    ``None`` on any failure so the caller can fall back to OpenCV.
-    """
-    try:
-        import av  # noqa: F401
-    except Exception:
-        return None
-
-    scan_stride = max(1, int(scan_stride))
-    target_frames = list(range(int(start_frame), int(end_frame), scan_stride))
-    if len(target_frames) == 0:
-        return None
-
-    for use_hw in (True, False):
-        try:
-            result = _pyav_decode_targets(
-                path,
-                target_frames,
-                out_w,
-                out_h,
-                fps,
-                progress_cb,
-                cancel_cb,
-                use_hw,
-            )
-        except RuntimeError as e:
-            if "cancelled by user" in str(e).lower():
-                raise
-            result = None
-        except Exception:
-            result = None
-        if result is not None:
-            return result
-    return None
-
-
 @dataclass
 class VideoFrame:
     index: int
@@ -189,6 +246,15 @@ class VideoFrame:
     rgb: np.ndarray
     sharpness: float
     highres_rgb: Optional[np.ndarray] = None
+    highres_memmap_ref: Optional[tuple] = None
+
+    def get_highres_rgb(self) -> Optional[np.ndarray]:
+        if self.highres_rgb is not None:
+            return self.highres_rgb
+        if self.highres_memmap_ref is not None:
+            mm, idx = self.highres_memmap_ref
+            return np.asarray(mm[idx])
+        return None
 
 
 @dataclass
@@ -352,6 +418,8 @@ def _iter_grid_nvdec_pass(
         frame_iter = None
         last_sec: Optional[float] = None
         gop_samples: List[float] = []
+        rot_code: Optional[int] = None
+        rot_checked = False
 
         for f_target in target_frames:
             if cancel_cb and cancel_cb():
@@ -397,6 +465,7 @@ def _iter_grid_nvdec_pass(
                     break
 
             if got is None:
+                stats["eof_reached"] = True
                 if use_nonkey:
                     yield (-1, None)
                 return
@@ -408,6 +477,13 @@ def _iter_grid_nvdec_pass(
             except Exception:
                 return
             bgr = np.ascontiguousarray(bgr, dtype=np.uint8)
+            if not rot_checked:
+                try:
+                    rot_code = _detect_pyav_rotation_code(path, stream, bgr)
+                except Exception:
+                    rot_code = None
+                rot_checked = True
+            bgr = _apply_rot(bgr, rot_code)
             stats["decode_s"] += time.perf_counter() - t0
             stats["decoded_frames"] += 1
 
@@ -542,7 +618,7 @@ def extract_keyframes(
     # Decode the exact uniform grid with NVDEC at 4K, then downscale with
     # cv2.INTER_AREA (identical to the OpenCV path). Fall back to OpenCV when
     # hardware decode is unavailable or the stream ends early.
-    if has_known_window and scan_stride >= 8 and max(orig_w, orig_h) >= 480:
+    if has_known_window and scan_stride >= 1 and max(orig_w, orig_h) >= 480:
         nvdec_targets = list(range(start_frame, end_frame, scan_stride))
         n_before = len(candidates)
         nv_stats = {
@@ -551,6 +627,7 @@ def extract_keyframes(
             "decoded_frames": 0,
             "decode_s": 0.0,
             "completed": False,
+            "eof_reached": False,
             "pts_sec": {},
         }
         try:
@@ -571,8 +648,10 @@ def extract_keyframes(
                         )
                 while pending:
                     candidates.append(pending.popleft().result())
-            nvdec_ok = nv_stats["completed"] and (
-                (len(candidates) - n_before) == len(nvdec_targets)
+            n_decoded = len(candidates) - n_before
+            nvdec_ok = nv_stats["completed"] or (
+                bool(nv_stats.get("eof_reached", False))
+                and n_decoded >= max(2, int(0.95 * len(nvdec_targets)))
             )
         except Exception:
             if cancel_cb and cancel_cb():
@@ -682,12 +761,19 @@ def extract_keyframes(
 
     # space keyframes evenly along cumulative camera motion arc-length so pans keep high overlap
     step_motions = [0.0]
-    for k in range(1, len(candidates)):
-        if cancel_cb and cancel_cb():
-            raise RuntimeError("build cancelled by user")
-        mot = _motion_score(candidates[k - 1][3], candidates[k][3])
+    if cancel_cb and cancel_cb():
+        raise RuntimeError("build cancelled by user")
+    if len(candidates) > 1:
+        pairs = [
+            (candidates[k - 1][3], candidates[k][3])
+            for k in range(1, len(candidates))
+        ]
+        with ThreadPoolExecutor(
+            max_workers=min(8, os.cpu_count() or 4)
+        ) as motion_pool:
+            mots = list(motion_pool.map(lambda pp: _motion_score(pp[0], pp[1]), pairs))
         # blend actual optical flow with a tiny time floor so static clips still progress
-        step_motions.append(float(np.clip(mot, 0.15, 18.0)) + 0.25)
+        step_motions.extend(float(np.clip(mot, 0.15, 18.0)) + 0.25 for mot in mots)
 
     cum_mot = np.cumsum(step_motions)
     target_arcs = np.linspace(0.0, cum_mot[-1], max_frames)
@@ -761,6 +847,34 @@ def extract_keyframes(
     )
 
 
+def _make_unique_texture(rng: np.random.Generator, size: int, base_rgb: list[int]) -> np.ndarray:
+    """Generate a non-repeating procedural RGB texture with multi-scale noise and geometric shapes."""
+    tex = np.broadcast_to(np.asarray(base_rgb, dtype=np.float32), (size, size, 3)).copy()
+    for scale in (16, 32, 64, 128):
+        g = rng.normal(0.0, 22.0, size=(scale, scale, 3)).astype(np.float32)
+        tex += cv2.resize(g, (size, size), interpolation=cv2.INTER_LINEAR)
+    tex_u8 = np.clip(tex, 15, 240).astype(np.uint8)
+    for _ in range(45):
+        col = tuple(int(c) for c in rng.integers(30, 240, size=3))
+        edge_col = (255 - col[0], 255 - col[1], 255 - col[2])
+        kind = int(rng.integers(0, 3))
+        if kind == 0:
+            x1, y1 = int(rng.integers(0, size - 16)), int(rng.integers(0, size - 16))
+            x2, y2 = int(rng.integers(x1 + 8, min(size, x1 + 64))), int(rng.integers(y1 + 8, min(size, y1 + 64)))
+            cv2.rectangle(tex_u8, (x1, y1), (x2, y2), col, -1)
+            cv2.rectangle(tex_u8, (x1, y1), (x2, y2), edge_col, 2)
+        elif kind == 1:
+            cx_i, cy_i = int(rng.integers(12, size - 12)), int(rng.integers(12, size - 12))
+            rad = int(rng.integers(6, 28))
+            cv2.circle(tex_u8, (cx_i, cy_i), rad, col, -1)
+            cv2.circle(tex_u8, (cx_i, cy_i), rad, edge_col, 2)
+        else:
+            pts = rng.integers(8, size - 8, size=(3, 2)).astype(np.int32)
+            cv2.fillPoly(tex_u8, [pts], col)
+            cv2.polylines(tex_u8, [pts], True, edge_col, 2)
+    return tex_u8
+
+
 def generate_demo_video(
     output_path: str | Path,
     duration_sec: float = 5.0,
@@ -772,41 +886,28 @@ def generate_demo_video(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(42)
-    pts_list = []
-    col_list = []
+    tex_sz = 384
 
-    def add_surface(p0, u_vec, v_vec, nu, nv, base_rgb, checker=True):
-        u = np.linspace(0.0, 1.0, nu)[:, None]
-        v = np.linspace(0.0, 1.0, nv)[None, :]
-        pts = (
-            np.asarray(p0)[None, None, :]
-            + u[:, :, None] * np.asarray(u_vec)[None, None, :]
-            + v[:, :, None] * np.asarray(v_vec)[None, None, :]
-        ).reshape(-1, 3)
+    def _quad(p0, u_vec, v_vec, base_rgb):
+        p0a = np.asarray(p0, dtype=np.float32)
+        ua = np.asarray(u_vec, dtype=np.float32)
+        va = np.asarray(v_vec, dtype=np.float32)
+        corners = np.stack([p0a, p0a + ua, p0a + ua + va, p0a + va], axis=0)
+        tex = _make_unique_texture(rng, tex_sz, base_rgb)
+        return corners, tex
 
-        cols = np.broadcast_to(np.asarray(base_rgb, dtype=np.float32), pts.shape).copy()
-        if checker:
-            cu = (u * 8).astype(int)
-            cv_grid = (v * 8).astype(int)
-            mask = ((cu + cv_grid) % 2 == 0).reshape(-1)
-            cols[mask] *= 0.72
-        noise = rng.uniform(-18, 18, size=cols.shape)
-        cols = np.clip(cols + noise, 15, 245).astype(np.uint8)
-        pts_list.append(pts)
-        col_list.append(cols)
-
-    add_surface([-4.0, 1.2, 2.0], [8.0, 0.0, 0.0], [0.0, 0.0, 8.0], 130, 130, [150, 145, 135])
-    add_surface([-4.0, -2.2, 9.5], [8.0, 0.0, 0.0], [0.0, 3.4, 0.0], 130, 70, [195, 115, 85])
-    add_surface([-4.0, -2.2, 2.5], [0.0, 0.0, 7.0], [0.0, 3.4, 0.0], 110, 65, [95, 150, 185])
-    add_surface([4.0, -2.2, 2.5], [0.0, 0.0, 7.0], [0.0, 3.4, 0.0], 110, 65, [120, 175, 125])
-
-    add_surface([-1.6, -1.0, 4.5], [0.9, 0.0, 0.0], [0.0, 2.2, 0.0], 45, 60, [220, 185, 75])
-    add_surface([-0.7, -1.0, 4.5], [0.0, 0.0, 0.9], [0.0, 2.2, 0.0], 45, 60, [190, 155, 60])
-    add_surface([0.8, -0.4, 5.8], [1.3, 0.0, 0.0], [0.0, 1.6, 0.0], 55, 50, [185, 95, 195])
-    add_surface([0.8, -0.4, 5.8], [0.0, 0.0, 1.2], [0.0, 1.6, 0.0], 50, 50, [155, 75, 165])
-
-    world_pts = np.concatenate(pts_list, axis=0).astype(np.float32)
-    world_cols = np.concatenate(col_list, axis=0)
+    quads = [
+        _quad([-4.0, 1.2, 2.8], [8.0, 0.0, 0.0], [0.0, 0.0, 6.7], [150, 145, 135]),
+        _quad([-4.0, -2.2, 9.5], [8.0, 0.0, 0.0], [0.0, 3.4, 0.0], [195, 115, 85]),
+        _quad([-4.0, -2.2, 2.8], [0.0, 0.0, 6.7], [0.0, 3.4, 0.0], [95, 150, 185]),
+        _quad([4.0, -2.2, 2.8], [0.0, 0.0, 6.7], [0.0, 3.4, 0.0], [120, 175, 125]),
+        _quad([-1.6, -1.0, 4.5], [0.9, 0.0, 0.0], [0.0, 2.2, 0.0], [220, 185, 75]),
+        _quad([-0.7, -1.0, 4.5], [0.0, 0.0, 0.9], [0.0, 2.2, 0.0], [190, 155, 60]),
+        _quad([0.8, -0.4, 5.8], [1.3, 0.0, 0.0], [0.0, 1.6, 0.0], [185, 95, 195]),
+        _quad([0.8, -0.4, 5.8], [0.0, 0.0, 1.2], [0.0, 1.6, 0.0], [155, 75, 165]),
+    ]
+    src_pts = np.array([[0, 0], [tex_sz - 1, 0], [tex_sz - 1, tex_sz - 1], [0, tex_sz - 1]], dtype=np.float32)
+    src_mask = np.full((tex_sz, tex_sz), 255, dtype=np.uint8)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out), fourcc, float(fps), (width, height))
@@ -821,13 +922,13 @@ def generate_demo_video(
         t = idx / max(1, total_frames - 1)
         cam_pos = np.array(
             [
-                -0.9 + 1.8 * t,
+                -1.1 + 2.2 * t,
                 -0.15 + 0.12 * np.sin(t * np.pi * 2.0),
-                1.6 + 1.4 * t,
+                0.3 + 1.0 * t,
             ],
             dtype=np.float32,
         )
-        yaw = -0.18 + 0.36 * t
+        yaw = -0.20 + 0.40 * t
         pitch = 0.05
 
         cyaw, syaw = np.cos(yaw), np.sin(yaw)
@@ -836,31 +937,29 @@ def generate_demo_video(
         r_pitch = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float32)
         r_wc = r_pitch @ r_yaw
 
-        rel = (world_pts - cam_pos[None, :]) @ r_wc.T
-        valid = rel[:, 2] > 0.4
-        rel = rel[valid]
-        cols = world_cols[valid]
-
-        order = np.argsort(rel[:, 2])[::-1]
-        rel = rel[order]
-        cols = cols[order]
-
-        u = np.round(fx * (rel[:, 0] / rel[:, 2]) + cx).astype(np.int32)
-        v = np.round(fy * (rel[:, 1] / rel[:, 2]) + cy).astype(np.int32)
-        in_bounds = (u >= 0) & (u < width) & (v >= 0) & (v < height)
-        u, v, cols = u[in_bounds], v[in_bounds], cols[in_bounds]
-
         frame = np.zeros((height, width, 3), dtype=np.uint8)
         grad = np.linspace(35, 75, height, dtype=np.uint8)[:, None]
         frame[:, :, 0] = grad
         frame[:, :, 1] = grad + 10
         frame[:, :, 2] = grad + 20
 
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                uu = np.clip(u + dx, 0, width - 1)
-                vv = np.clip(v + dy, 0, height - 1)
-                frame[vv, uu] = cols[:, ::-1]
+        # Sort quads back-to-front by mean camera-space depth
+        quad_depths = []
+        for qi, (corners, tex) in enumerate(quads):
+            rel = (corners - cam_pos[None, :]) @ r_wc.T
+            if np.all(rel[:, 2] > 0.4):
+                quad_depths.append((float(rel[:, 2].mean()), rel, tex))
+        quad_depths.sort(key=lambda x: x[0], reverse=True)
+
+        for _, rel, tex in quad_depths:
+            dst_pts = np.stack(
+                [fx * (rel[:, 0] / rel[:, 2]) + cx, fy * (rel[:, 1] / rel[:, 2]) + cy],
+                axis=-1,
+            ).astype(np.float32)
+            H_mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
+            warped = cv2.warpPerspective(tex[:, :, ::-1], H_mat, (width, height), flags=cv2.INTER_LINEAR)
+            wmask = cv2.warpPerspective(src_mask, H_mat, (width, height), flags=cv2.INTER_NEAREST) > 127
+            frame[wmask] = warped[wmask]
 
         writer.write(frame)
 

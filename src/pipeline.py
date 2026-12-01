@@ -593,7 +593,7 @@ class VideoTo3DPipeline:
                 mid_res_steps=gs_cfg.mid_res_steps,
                 cap_max=eff_cap_max,
                 sh_degree=eff_sh_deg,
-                refine_poses=bool(getattr(cfg, "refine_poses", True)),
+                refine_poses=bool(getattr(cfg, "refine_poses", False)),
                 refine_start_iter=gs_cfg.refine_start_iter,
                 refine_stop_iter=gs_cfg.refine_stop_iter,
                 refine_every=gs_cfg.refine_every,

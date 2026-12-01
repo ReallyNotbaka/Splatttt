@@ -32,7 +32,10 @@ _SSIM_KERNEL_CACHE: Dict[Tuple[int, torch.dtype, torch.device], Tuple[torch.Tens
 try:
     from fused_ssim import fused_ssim as _FUSED_SSIM_FN
 except Exception:
-    _FUSED_SSIM_FN = None
+    try:
+        from fussim import fused_ssim as _FUSED_SSIM_FN
+    except Exception:
+        _FUSED_SSIM_FN = None
 
 
 def _apply_pose_delta(
@@ -1012,7 +1015,19 @@ def train_3dgs_scene(
             k_mid_gpu = k_gpu
 
         full_bytes = num_views * height * width * 3
-        use_gpu_views = is_cuda and full_bytes <= 512_000_000
+        max_gpu_view_bytes = 512_000_000
+        gt_ssim_max_bytes = 256 * 1024 * 1024
+        if is_cuda:
+            try:
+                free_b, _ = torch.cuda.mem_get_info(device)
+                avail_b = max(0, int(free_b) - 2_200_000_000)
+                max_gpu_view_bytes = max(512_000_000, min(1_500_000_000, int(avail_b * 0.45)))
+                gt_ssim_max_bytes = max(
+                    256 * 1024 * 1024, min(600 * 1024 * 1024, int(avail_b * 0.20))
+                )
+            except Exception:
+                pass
+        use_gpu_views = is_cuda and full_bytes <= max_gpu_view_bytes
         if use_gpu_views:
             half_imgs_gpu = (
                 torch.from_numpy(np.stack(half_images, axis=0)).to(
@@ -1210,7 +1225,6 @@ def train_3dgs_scene(
         inv_255 = 1.0 / 255.0
         gt_ssim_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         gt_ssim_cache_bytes = 0
-        gt_ssim_max_bytes = 256 * 1024 * 1024
         seen_steps: Optional[torch.Tensor] = None
         max_aniso_log = math.log(12.0)
         preview_interval = max(250, int(steps) // 10)

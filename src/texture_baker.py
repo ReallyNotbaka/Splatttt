@@ -13,12 +13,12 @@ what Trimesh, PyVista and the OBJ/glTF exporters expect.  The returned texture
 ``row = (1 - v) * (size - 1)`` recovers the baked colour.
 """
 
-import os
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import open3d as o3d
 import open3d.core as o3c
 import torch
@@ -28,13 +28,14 @@ import xatlas
 from src.pose_tracker import CameraPose
 from src.video_ingest import (
     VideoFrame,
-    _apply_rot,
-    _detect_pyav_rotation_code,
+    apply_rotation,
+    detect_pyav_rotation_code,
+    open_pyav_video,
 )
 
 
-TEXEL_CHUNK = 2_000_000
-GPU_ACC_MAX_TEXELS = 12_000_000
+TEXEL_CHUNK = 4_000_000
+GPU_ACC_MAX_TEXELS = 16_800_000
 
 
 def _select_sharpest_views(
@@ -61,11 +62,11 @@ def _select_sharpest_views(
 
 
 def _decimate_mesh(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    cols: np.ndarray,
+    verts: NDArray[Any],
+    faces: NDArray[Any],
+    cols: NDArray[Any],
     target_tris: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
     if len(faces) <= int(target_tris):
         m = o3d.geometry.TriangleMesh()
         m.vertices = o3d.utility.Vector3dVector(verts.astype(np.float64))
@@ -78,14 +79,15 @@ def _decimate_mesh(
 
     try:
         import fast_simplification
-        from scipy.spatial import cKDTree
+        from scipy.spatial import KDTree
 
-        v_dec, f_dec = fast_simplification.simplify(
-            verts.astype(np.float32),
+        simp: Any = fast_simplification.simplify(
+            verts,
             faces.astype(np.int32),
             target_count=int(target_tris),
             agg=7,
         )
+        v_dec, f_dec = simp[0], simp[1]
         if len(f_dec) > 0 and len(v_dec) > 0:
             m_dec = o3d.geometry.TriangleMesh()
             m_dec.vertices = o3d.utility.Vector3dVector(np.asarray(v_dec, dtype=np.float64))
@@ -101,7 +103,7 @@ def _decimate_mesh(
             if len(f_dec) > 0 and len(v_dec) > 0:
                 if len(n_dec) != len(v_dec):
                     n_dec = np.zeros_like(v_dec, dtype=np.float32)
-                tree = cKDTree(verts)
+                tree = KDTree(verts)
                 _, nearest_idx = tree.query(v_dec, workers=-1)
                 c_dec = cols[nearest_idx].astype(np.uint8)
                 return v_dec, f_dec, n_dec, c_dec
@@ -136,8 +138,8 @@ def _decimate_mesh(
 
 
 def _unwrap_uvs(
-    verts: np.ndarray, faces: np.ndarray, tex_size: int
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    verts: NDArray[Any], faces: NDArray[Any], tex_size: int
+) -> Tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
     v32 = np.ascontiguousarray(verts.astype(np.float32))
     f32 = np.ascontiguousarray(faces.astype(np.uint32))
 
@@ -155,6 +157,11 @@ def _unwrap_uvs(
         # 160k-triangle scans for a <10% stretch improvement, so keep the
         # initial LSCM parametrisation only.
         chart_opts.max_iterations = 0
+        if len(f32) > 15_000:
+            # skip slow chart rotation / bilinear pack passes on dense scans (cuts ~25s)
+            pack_opts.rotate_charts = False
+            pack_opts.bilinear = False
+            chart_opts.max_cost = 4.0
         atlas.generate(chart_options=chart_opts, pack_options=pack_opts)
         if atlas.atlas_count > 0:
             vmapping, f_uv, uvs = atlas[0]
@@ -171,11 +178,11 @@ def _unwrap_uvs(
 
 
 def _compact_mesh(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    norms: np.ndarray,
-    cols: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    verts: NDArray[Any],
+    faces: NDArray[Any],
+    norms: NDArray[Any],
+    cols: NDArray[Any],
+) -> Tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
     """Drops unreferenced vertices and reindexes ``faces`` accordingly."""
     used = np.unique(faces)
     remap = np.full(len(verts), -1, dtype=np.int64)
@@ -196,12 +203,12 @@ def _compact_mesh(
 
 
 def _unwrap_uvs_dual(
-    v_hero: np.ndarray,
-    f_hero: np.ndarray,
-    v_outer: np.ndarray,
-    f_outer: np.ndarray,
+    v_hero: NDArray[Any],
+    f_hero: NDArray[Any],
+    v_outer: NDArray[Any],
+    f_outer: NDArray[Any],
     tex_size: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
     """Unwraps two meshes into one atlas with Hero getting priority.
 
     The outer mesh is only scaled down (0.40x around its centroid) for the
@@ -228,6 +235,10 @@ def _unwrap_uvs_dual(
         pack_opts.padding = 4
         chart_opts = xatlas.ChartOptions()
         chart_opts.max_iterations = 0
+        if (len(f_hero32) + len(f_outer32)) > 15_000:
+            pack_opts.rotate_charts = False
+            pack_opts.bilinear = False
+            chart_opts.max_cost = 4.0
         atlas.generate(chart_options=chart_opts, pack_options=pack_opts)
 
         if atlas.mesh_count >= 2:
@@ -274,26 +285,31 @@ def _sky_pixels(
     return bright_blue | blown
 
 
+def _o3c_tensor(arr: Any, dtype: Any = None) -> o3c.Tensor:
+    cls = cast(Any, o3c.Tensor)
+    return cls(arr, dtype=dtype) if dtype is not None else cls(arr)
+
+
 def _bake_geometry_textures(
-    v_uv: np.ndarray,
-    f_uv: np.ndarray,
-    n_uv: np.ndarray,
-    c_uv: np.ndarray,
-    uvs_gl: np.ndarray,
+    v_uv: NDArray[Any],
+    f_uv: NDArray[Any],
+    n_uv: NDArray[Any],
+    c_uv: NDArray[Any],
+    uvs_gl: NDArray[Any],
     tex_size: int,
-) -> Dict[str, np.ndarray]:
+) -> Dict[str, NDArray[Any]]:
     tmesh = o3d.t.geometry.TriangleMesh(o3c.Device("CPU:0"))
-    tmesh.vertex.positions = o3c.Tensor(v_uv.astype(np.float32))
-    tmesh.triangle.indices = o3c.Tensor(f_uv.astype(np.int32))
-    tmesh.triangle.texture_uvs = o3c.Tensor(
+    tmesh.vertex.positions = _o3c_tensor(v_uv.astype(np.float32))
+    tmesh.triangle.indices = _o3c_tensor(f_uv.astype(np.int32))
+    tmesh.triangle.texture_uvs = _o3c_tensor(
         uvs_gl[f_uv].astype(np.float32), dtype=o3c.float32
     )
-    tmesh.vertex["pos"] = o3c.Tensor(v_uv.astype(np.float32), dtype=o3c.float32)
-    tmesh.vertex["nrm"] = o3c.Tensor(n_uv.astype(np.float32), dtype=o3c.float32)
-    tmesh.vertex["vcol"] = o3c.Tensor(
+    tmesh.vertex["pos"] = _o3c_tensor(v_uv.astype(np.float32), dtype=o3c.float32)
+    tmesh.vertex["nrm"] = _o3c_tensor(n_uv.astype(np.float32), dtype=o3c.float32)
+    tmesh.vertex["vcol"] = _o3c_tensor(
         (c_uv.astype(np.float32) / 255.0), dtype=o3c.float32
     )
-    tmesh.vertex["cov"] = o3c.Tensor(
+    tmesh.vertex["cov"] = _o3c_tensor(
         np.ones((len(v_uv), 1), dtype=np.float32), dtype=o3c.float32
     )
 
@@ -318,18 +334,18 @@ def _load_highres_frame(
     cap: Optional["cv2.VideoCapture"],
     frame: VideoFrame,
     work_size: Tuple[int, int],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     k1_cal: float,
     max_src_dim: int,
-    map_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]],
-) -> np.ndarray:
+    map_cache: Dict[Tuple[int, int], Tuple[NDArray[Any], NDArray[Any]]],
+) -> NDArray[Any]:
     work_rgb = np.ascontiguousarray(frame.rgb)
     if cap is None:
         return work_rgb
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame.index))
     ok, bgr = cap.read()
-    if not ok or bgr is None:
+    if not ok or getattr(bgr, "size", 0) == 0:
         return work_rgb
 
     orig_h, orig_w = bgr.shape[:2]
@@ -363,7 +379,7 @@ def _load_highres_frame(
             )
             dist = np.array([k1_cal, 0.0, 0.0, 0.0], dtype=np.float64)
             maps = cv2.initUndistortRectifyMap(
-                k_hi, dist, None, k_hi, (w_hi, h_hi), cv2.CV_32FC1
+                k_hi, dist, np.eye(3, dtype=np.float64), k_hi, (w_hi, h_hi), cv2.CV_32FC1
             )
             map_cache[key] = maps
         rgb = cv2.remap(
@@ -387,8 +403,6 @@ def _iter_highres_frames_pyav(
     falls back to software PyAV, and if that fails, stops so the caller
     transparently falls back to OpenCV for that frame.
     """
-    from src.video_ingest import _open_pyav_video
-
     if len(targets) == 0:
         return
 
@@ -397,7 +411,7 @@ def _iter_highres_frames_pyav(
         if not remaining:
             break
         try:
-            container = _open_pyav_video(video_path, use_hw=use_hw)
+            container = open_pyav_video(video_path, use_hw=use_hw)
         except Exception:
             continue
 
@@ -434,19 +448,22 @@ def _iter_highres_frames_pyav(
 
                 frame = None
                 first_seek_t: Optional[float] = None
+                assert frame_iter is not None
                 for fr in frame_iter:
-                    if fr.time is None:
+                    fr_t: Any = fr.time
+                    if fr_t is None:
                         continue
+                    ft = float(fr_t)
                     if need_seek and first_seek_t is None:
-                        first_seek_t = float(fr.time)
+                        first_seek_t = ft
                         est_gop_sec = min(12.0, max(est_gop_sec, target_abs - first_seek_t))
-                    if last_ts is not None and (fr.time - stream_start) <= last_ts + (0.25 / fps):
+                    if last_ts is not None and (ft - stream_start) <= last_ts + (0.25 / fps):
                         continue
                     frame = fr
                     # Fresh backward seek lands on an I-frame at/before the target.
-                    if need_seek and abs(fr.time - target_abs) <= 0.45 / fps:
+                    if need_seek and abs(ft - target_abs) <= 0.45 / fps:
                         break
-                    if fr.time >= target_abs - (0.35 / fps):
+                    if ft >= target_abs - (0.35 / fps):
                         break
 
                 if frame is None:
@@ -459,11 +476,11 @@ def _iter_highres_frames_pyav(
                 bgr = np.ascontiguousarray(bgr, dtype=np.uint8)
                 if not rot_checked:
                     try:
-                        rot_code = _detect_pyav_rotation_code(video_path, stream, bgr)
+                        rot_code = detect_pyav_rotation_code(video_path, stream, bgr)
                     except Exception:
                         rot_code = None
                     rot_checked = True
-                bgr = _apply_rot(bgr, rot_code)
+                bgr = apply_rotation(bgr, rot_code)
                 if (bgr.shape[1], bgr.shape[0]) != (w_hi, h_hi):
                     bgr = cv2.resize(bgr, (w_hi, h_hi), interpolation=cv2.INTER_AREA)
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -480,15 +497,15 @@ def _iter_highres_frames_pyav(
 
 
 def bake_highres_uv_texture(
-    verts_colmap: np.ndarray,
-    faces: np.ndarray,
-    norms_colmap: np.ndarray,
-    fallback_cols: np.ndarray,
+    verts_colmap: NDArray[Any],
+    faces: NDArray[Any],
+    norms_colmap: NDArray[Any],
+    fallback_cols: NDArray[Any],
     frames: List[VideoFrame],
-    depths: List[np.ndarray],
-    masks: List[np.ndarray],
+    depths: List[NDArray[Any]],
+    masks: List[NDArray[Any]],
     poses: List[CameraPose],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     fuse_indices: List[int],
     video_path: Optional[Path] = None,
     k1_cal: float = 0.0,
@@ -496,17 +513,17 @@ def bake_highres_uv_texture(
     scene_type: str = "indoor",
     max_bake_views: int = 48,
     max_src_dim: int = 1600,
-    target_tris: int = 220000,
+    target_tris: int = 90000,
     tex_size: Optional[int] = None,
     hero_face_count: Optional[int] = None,
     cancel_cb: Optional[Callable[[], bool]] = None,
 ) -> Tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    Optional[np.ndarray],
-    Optional[np.ndarray],
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+    Optional[NDArray[Any]],
+    Optional[NDArray[Any]],
 ]:
     if len(verts_colmap) < 50 or len(faces) < 50:
         return verts_colmap, faces, norms_colmap, fallback_cols, None, None
@@ -530,7 +547,9 @@ def bake_highres_uv_texture(
         hero_face_count is not None
         and 0 < int(hero_face_count) < len(f_work)
     )
+    v_hero = f_hero = v_outer = f_outer = np.zeros(0)
     if dual:
+        assert hero_face_count is not None
         hfc = int(hero_face_count)
         v_hero, f_hero, n_hero, c_hero = _compact_mesh(
             v_work, f_work[:hfc], n_work, c_work
@@ -545,9 +564,9 @@ def bake_highres_uv_texture(
                 v_hero, f_hero, n_hero, c_hero = _decimate_mesh(
                     v_hero, f_hero, c_hero, int(target_tris)
                 )
-            if len(f_outer) > 45000:
+            if len(f_outer) > 16000:
                 v_outer, f_outer, n_outer, c_outer = _decimate_mesh(
-                    v_outer, f_outer, c_outer, 45000
+                    v_outer, f_outer, c_outer, 16000
                 )
             v_work = np.vstack([v_hero, v_outer]).astype(np.float32)
             n_work = np.vstack([n_hero, n_outer]).astype(np.float32)
@@ -608,9 +627,9 @@ def bake_highres_uv_texture(
     dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     store_dev = "cuda" if (dev == "cuda" and n_valid <= GPU_ACC_MAX_TEXELS) else "cpu"
 
-    pos_t = torch.from_numpy(pos_valid).to(store_dev)
-    nrm_t = F.normalize(torch.from_numpy(nrm_valid).to(store_dev), dim=-1)
-    fb_t = torch.from_numpy(fb_valid).to(store_dev)
+    pos_t = torch.as_tensor(pos_valid).to(store_dev)
+    nrm_t = F.normalize(torch.as_tensor(nrm_valid).to(store_dev), dim=-1)
+    fb_t = torch.as_tensor(fb_valid).to(store_dev)
 
     m_log_s = torch.full((n_valid,), -float("inf"), dtype=torch.float32, device=store_dev)
     acc_w = torch.zeros((n_valid,), dtype=torch.float32, device=store_dev)
@@ -619,7 +638,7 @@ def bake_highres_uv_texture(
     gain_idx_np = np.unique(
         np.linspace(0, n_valid - 1, min(n_valid, 80_000), dtype=np.int64)
     )
-    gain_idx = torch.from_numpy(gain_idx_np).to(store_dev)
+    gain_idx = torch.as_tensor(gain_idx_np).to(store_dev)
 
     caps: Optional["cv2.VideoCapture"] = None
     orig_w, orig_h = w_work, h_work
@@ -633,7 +652,7 @@ def bake_highres_uv_texture(
                 orig_h = int(cap_try.get(cv2.CAP_PROP_FRAME_HEIGHT) or h_work)
             else:
                 cap_try.release()
-    map_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+    map_cache: Dict[Tuple[int, int], Tuple[NDArray[Any], NDArray[Any]]] = {}
 
     has_memmap = any(
         getattr(frames[i], "highres_memmap_ref", None) is not None
@@ -712,7 +731,7 @@ def bake_highres_uv_texture(
                             )
                             dist = np.array([k1_cal, 0.0, 0.0, 0.0], dtype=np.float64)
                             maps = cv2.initUndistortRectifyMap(
-                                k_hi, dist, None, k_hi, (w_hi, h_hi), cv2.CV_32FC1
+                                k_hi, dist, np.eye(3, dtype=np.float64), k_hi, (w_hi, h_hi), cv2.CV_32FC1
                             )
                             map_cache[key] = maps
                         rgb_hi = cv2.remap(
@@ -721,20 +740,20 @@ def bake_highres_uv_texture(
                         )
                     rgb_hi = np.ascontiguousarray(rgb_hi)
 
-                r_wc = torch.from_numpy(pose.r_wc.astype(np.float32)).to(dev)
-                t_wc = torch.from_numpy(pose.t_wc.astype(np.float32)).to(dev)
+                r_wc = torch.as_tensor(pose.r_wc.astype(np.float32)).to(dev)
+                t_wc = torch.as_tensor(pose.t_wc.astype(np.float32)).to(dev)
                 rgb_t = (
-                    torch.from_numpy(rgb_hi)
+                    torch.as_tensor(rgb_hi)
                     .to(dev)
                     .float()
                     .permute(2, 0, 1)
                     .unsqueeze(0)
                 )
-                d_t = torch.from_numpy(np.ascontiguousarray(depth_i)).to(dev).view(
+                d_t = torch.as_tensor(np.ascontiguousarray(depth_i)).to(dev).view(
                     1, 1, h_work, w_work
                 )
                 m_t = (
-                    torch.from_numpy(np.ascontiguousarray(mask_i.astype(np.float32)))
+                    torch.as_tensor(np.ascontiguousarray(mask_i.astype(np.float32)))
                     .to(dev)
                     .view(1, 1, h_work, w_work)
                 )
@@ -794,7 +813,8 @@ def bake_highres_uv_texture(
                     cos_v = (nr * view_dir).sum(dim=-1)
                     # COLMAP +Y points down, so a texel above the camera gives a
                     # positive "looking up" ray component.
-                    dist = torch.norm(p - t_wc.unsqueeze(0), dim=-1)
+                    torch_la: Any = torch.linalg
+                    dist = torch_la.vector_norm(p - t_wc.unsqueeze(0), dim=-1)
                     d_w_up = -(p[:, 1] - t_wc[1]) / torch.clamp(dist, min=1e-4)
                     ok = m_obs & (dz < vis_tol) & (cos_v > 0.10)
                     return (
@@ -803,7 +823,7 @@ def bake_highres_uv_texture(
                     )
 
                 # --- exposure gain from a quick texel subsample -----------------
-                p_g, z_g, u_n_g, v_n_g, dz_g, _, cos_g, ok_g, grid_g, up_g, _, _, ok_glob_g = _project(gain_idx)
+                _, _, _, _, _, _, _, ok_g, grid_g, up_g, _, _, ok_glob_g = _project(gain_idx)
                 gain = torch.ones(3, dtype=torch.float32, device=dev)
                 if int(ok_g.sum()) >= 32:
                     rgb_g = (
@@ -832,7 +852,7 @@ def bake_highres_uv_texture(
                 for start in range(0, n_valid, TEXEL_CHUNK):
                     end = min(start + TEXEL_CHUNK, n_valid)
                     idx = torch.arange(start, end, dtype=torch.long, device=store_dev)
-                    p, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px, ok_glob = _project(idx)
+                    _, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px, ok_glob = _project(idx)
                     n_ok = int(ok.sum())
                     if n_ok == 0:
                         continue
@@ -910,10 +930,11 @@ def bake_highres_uv_texture(
     if int(n_valid) > 0:
         has_col = acc_w > 1e-6
         if bool(has_col.any()):
-            seen = has_col.cpu().numpy()
-            blended = (
-                acc_rgb / torch.clamp(acc_w, min=1e-6).unsqueeze(-1)
-            )[has_col].cpu().numpy()
+            seen = np.asarray(has_col.cpu(), dtype=np.bool_)
+            blended = np.asarray(
+                (acc_rgb / torch.clamp(acc_w, min=1e-6).unsqueeze(-1))[has_col].cpu(),
+                dtype=np.float32,
+            )
             rows = ys[seen]
             cols = xs[seen]
             tex_rgb[rows, cols] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
@@ -923,26 +944,48 @@ def bake_highres_uv_texture(
         torch.cuda.empty_cache()
 
     # 3px gutter dilation inside 4px island padding so mipmaps never bleed seams.
-    # Iterative masked box-filter dilation (~40 ms) instead of a global 4096^2 EDT.
     filled_valid = valid_mask.copy()
     if np.any(~filled_valid):
-        tex_f = tex_rgb.astype(np.float32)
-        for _ in range(3):
-            w_f = filled_valid.astype(np.float32)
-            w_sum = cv2.boxFilter(
-                w_f, ddepth=-1, ksize=(3, 3), normalize=False,
-                borderType=cv2.BORDER_REPLICATE,
-            )
-            grow = (~filled_valid) & (w_sum > 0.5)
-            if not np.any(grow):
-                break
-            c_sum = cv2.boxFilter(
-                tex_f * w_f[:, :, None], ddepth=-1, ksize=(3, 3),
-                normalize=False, borderType=cv2.BORDER_REPLICATE,
-            )
-            tex_f[grow] = c_sum[grow] / w_sum[grow, None]
-            filled_valid[grow] = True
-        tex_rgb = np.clip(np.round(tex_f), 0, 255).astype(np.uint8)
+        if dev == "cuda":
+            with torch.no_grad():
+                fv_t = torch.as_tensor(filled_valid).to(dev)
+                tf_t = torch.as_tensor(tex_rgb).to(dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0)
+                for _ in range(3):
+                    wf_t = fv_t.to(dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+                    w_sum_t = F.avg_pool2d(F.pad(wf_t, (1, 1, 1, 1), mode="replicate"), 3, stride=1, divisor_override=1)[0, 0]
+                    grow_t = (~fv_t) & (w_sum_t > 0.5)
+                    if not bool(grow_t.any()):
+                        break
+                    c_sum_t = F.avg_pool2d(
+                        F.pad(tf_t * wf_t, (1, 1, 1, 1), mode="replicate"), 3, stride=1, divisor_override=1
+                    )[0]
+                    tf_t[0, :, grow_t] = c_sum_t[:, grow_t] / w_sum_t[grow_t].unsqueeze(0)
+                    fv_t = fv_t | grow_t
+                tex_rgb = np.asarray(
+                    tf_t[0].permute(1, 2, 0).clamp(0.0, 255.0).round().to(torch.uint8).cpu(),
+                    dtype=np.uint8,
+                )
+                filled_valid = np.asarray(fv_t.cpu(), dtype=np.bool_)
+                del fv_t, tf_t
+                torch.cuda.empty_cache()
+        else:
+            tex_f = tex_rgb.astype(np.float32)
+            for _ in range(3):
+                w_f = filled_valid.astype(np.float32)
+                w_sum = cv2.boxFilter(
+                    w_f, ddepth=-1, ksize=(3, 3), normalize=False,
+                    borderType=cv2.BORDER_REPLICATE,
+                )
+                grow = (~filled_valid) & (w_sum > 0.5)
+                if not np.any(grow):
+                    break
+                c_sum = cv2.boxFilter(
+                    tex_f * w_f[:, :, None], ddepth=-1, ksize=(3, 3),
+                    normalize=False, borderType=cv2.BORDER_REPLICATE,
+                )
+                tex_f[grow] = c_sum[grow] / w_sum[grow, None]
+                filled_valid[grow] = True
+            tex_rgb = np.clip(np.round(tex_f), 0, 255).astype(np.uint8)
 
     # Refresh vertex colours from the sharp baked atlas so PLY / point exports
     # inherit high-res texture instead of the blurry 32-view fallback colours.

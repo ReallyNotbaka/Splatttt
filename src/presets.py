@@ -1,7 +1,7 @@
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, cast
 
 
 @dataclass
@@ -182,13 +182,16 @@ class PresetManager:
         if not self.path.exists():
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            items = raw.get("presets", []) if isinstance(raw, dict) else []
+            raw: Any = json.loads(self.path.read_text(encoding="utf-8"))
+            raw_dict = cast(Dict[str, Any], raw) if isinstance(raw, dict) else {}
+            items_raw = raw_dict.get("presets", [])
+            items: List[Any] = list(cast(List[Any], items_raw)) if isinstance(items_raw, list) else []
             for item in items:
                 if isinstance(item, dict) and "name" in item:
-                    item["builtin"] = False
+                    item_dict: Dict[str, Any] = dict(cast(Dict[str, Any], item))
+                    item_dict["builtin"] = False
                     valid_keys = {f for f in Preset.__dataclass_fields__}
-                    filtered = {k: v for k, v in item.items() if k in valid_keys}
+                    filtered: Dict[str, Any] = {k: v for k, v in item_dict.items() if k in valid_keys}
                     p = Preset(**filtered).sanitized()
                     if p.name.lower() not in BUILTIN_KEYS:
                         self._custom[p.name.lower()] = p

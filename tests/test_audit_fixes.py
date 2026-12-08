@@ -1,6 +1,8 @@
 from pathlib import Path
 import sys
+from typing import Any, Dict, List
 import numpy as np
+from numpy.typing import NDArray
 from PySide6.QtWidgets import QApplication
 import torch
 from src.native_viewer import Native3DWindow, configure_hidpi
@@ -45,7 +47,7 @@ def test_floor_hole_fill_walls_at_edge_and_no_exterior_leak():
     # L-shaped room with walls at perimeter (>200 above-floor verts so k_seal + floodFill run)
     # and a 40cm interior hole; exterior cutout x>0.30 & z>0.30 must NEVER be patched.
     cell = 0.025
-    floor_pts = []
+    floor_pts: List[List[float]] = []
     for x in np.arange(-1.0, 1.0, cell):
         for z in np.arange(-1.0, 1.0, cell):
             if x > 0.30 and z > 0.30:
@@ -54,7 +56,7 @@ def test_floor_hole_fill_walls_at_edge_and_no_exterior_leak():
                 continue
             floor_pts.append([x, 0.0, z])
 
-    wall_pts = []
+    wall_pts: List[List[float]] = []
     for y in np.linspace(0.25, 0.95, 5):
         for s in np.arange(-1.0, 1.0, cell):
             wall_pts.append([-1.0, y, s])
@@ -91,7 +93,7 @@ def test_floor_hole_fill_walls_at_edge_and_no_exterior_leak():
 def test_gravity_leveling_rotated_world_360():
     # World rotated 90 deg around X so camera vertical axis is (0, 0, -1) instead of (0, -1, 0)
     rx90 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
-    r_wcs = []
+    r_wcs: List[NDArray[Any]] = []
     for ang in np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False):
         ry = np.array(
             [[np.cos(ang), 0.0, np.sin(ang)], [0.0, 1.0, 0.0], [-np.sin(ang), 0.0, np.cos(ang)]],
@@ -109,7 +111,7 @@ def test_project_colmap_point_and_count_good_reg_images_handles_unregistered():
     class _Cam2DOnly:
         params = [500.0, 250.0, 250.0, 0.0]
 
-        def img_from_cam(self, pt):
+        def img_from_cam(self, pt: Any) -> NDArray[Any]:
             if len(pt) == 3:
                 raise TypeError("expects 2D normalized coords")
             return np.array([500.0 * pt[0] + 250.0, 500.0 * pt[1] + 250.0], dtype=np.float64)
@@ -123,11 +125,11 @@ def test_project_colmap_point_and_count_good_reg_images_handles_unregistered():
         translation = np.zeros(3, dtype=np.float64)
 
     class _P3D:
-        def __init__(self, xyz):
+        def __init__(self, xyz: List[float]) -> None:
             self.xyz = np.array(xyz, dtype=np.float64)
 
     class _P2D:
-        def __init__(self, xy, pid):
+        def __init__(self, xy: List[float], pid: int) -> None:
             self.xy = np.array(xy, dtype=np.float64)
             self.point3D_id = pid
 
@@ -144,14 +146,14 @@ def test_project_colmap_point_and_count_good_reg_images_handles_unregistered():
     class _RegIm:
         has_pose = True
 
-        def __init__(self, pts2d):
+        def __init__(self, pts2d: List[Any]) -> None:
             self.points2D = pts2d
 
         def cam_from_world(self):
             return _Pose()
 
     class _Rec:
-        def __init__(self, cam, images, points3d):
+        def __init__(self, cam: Any, images: Dict[int, Any], points3d: Dict[int, Any]) -> None:
             self.cameras = {1: cam}
             self.images = images
             self.points3D = points3d
@@ -163,14 +165,14 @@ def test_project_colmap_point_and_count_good_reg_images_handles_unregistered():
     uv = _project_colmap_point(cam, np.array([0.2, -0.4, 2.0], dtype=np.float64))
     assert uv is not None and np.allclose(uv, (300.0, 150.0), atol=1e-4)
 
-    p3s = {}
-    p2s = []
+    p3s: Dict[int, Any] = {}
+    p2s: List[Any] = []
     for i in range(10):
         xyz = [0.1 * (i - 5), 0.05 * (i - 5), 2.0]
         p3s[i] = _P3D(xyz)
         p2s.append(_P2D([500.0 * (xyz[0] / xyz[2]) + 250.0, 500.0 * (xyz[1] / xyz[2]) + 250.0], i))
 
-    rec = _Rec(cam, {1: _UnregIm(), 2: _RegIm(p2s)}, p3s)
+    rec: Any = _Rec(cam, {1: _UnregIm(), 2: _RegIm(p2s)}, p3s)
     assert _count_good_reg_images(rec, min_anchors=8) == 1
 
 
@@ -212,8 +214,10 @@ def test_build_3d_scene_empty_depths_guard():
 def test_video_ingest_monotonic_progress(tmp_path: Path):
     demo_mp4 = tmp_path / "prog_test.mp4"
     generate_demo_video(demo_mp4, duration_sec=2.0, fps=12, width=256, height=192)
-    fracs = []
-    vd = extract_keyframes(demo_mp4, max_frames=8, max_dim=256, progress_cb=lambda f, _m: fracs.append(f))
+    fracs: List[float] = []
+    def _rec_prog(f: float, _m: str) -> None:
+        fracs.append(f)
+    vd = extract_keyframes(demo_mp4, max_frames=8, max_dim=256, progress_cb=_rec_prog)
     assert len(vd.frames) == 8
     assert len(fracs) > 0
     assert all(fracs[i] <= fracs[i + 1] + 1e-9 for i in range(len(fracs) - 1))
@@ -269,7 +273,8 @@ def test_eval_gt_transformation_matrix_and_ply_mesh_sampling(tmp_path: Path):
     )
     mesh.triangles = o3d.utility.Vector3iVector(np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32))
     ply_mesh = tmp_path / "quad_mesh.ply"
-    o3d.io.write_triangle_mesh(str(ply_mesh), mesh)
+    o3d_io: Any = o3d.io
+    o3d_io.write_triangle_mesh(ply_mesh, mesh)
     sampled_pts = load_point_cloud(ply_mesh)
     assert len(sampled_pts) >= 10000, f"Expected uniform surface sampling on .ply mesh, got {len(sampled_pts)} pts"
 
@@ -340,7 +345,7 @@ def test_portrait_rotation_detection_matches_opencv_upright(tmp_path: Path):
 
     video = tmp_path / "portrait_probe.avi"
     writer = cv2.VideoWriter(
-        str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (96, 64)
+        str(video), cv2.VideoWriter.fourcc(*"MJPG"), 10.0, (96, 64)
     )
     frame = np.zeros((64, 96, 3), dtype=np.uint8)
     frame[:, :48] = (0, 0, 220)   # BGR red left
@@ -415,12 +420,12 @@ def test_build_3dgs_depth_priors_uses_sparse_obs_and_dedupes_dense():
         for i in range(n_frames)
     }
 
-    def _fake_est(frames, **_kw):
+    def _fake_est(frames: List[Any], **_kw: Any) -> tuple[List[NDArray[Any]], List[NDArray[Any]]]:
         depths = [np.full((h, w), 1.0, dtype=np.float32) for _ in frames]
         masks = [np.ones((h, w), dtype=bool) for _ in frames]
         return depths, masks
 
-    pipe.depth_engine.estimate_depths = _fake_est
+    setattr(pipe.depth_engine, "estimate_depths", _fake_est)
     dense_xyz, dense_rgb, view_depths = pipe._build_3dgs_depth_priors(
         frames=frames,
         valid_idx=list(range(n_frames)),

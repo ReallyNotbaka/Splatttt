@@ -2,7 +2,9 @@
 
 from pathlib import Path
 import struct
+from typing import Any, Dict, List, Tuple
 import numpy as np
+from numpy.typing import NDArray
 import pytest
 import torch
 
@@ -38,7 +40,8 @@ def test_is_gsplat_available_returns_bool():
 
 def test_export_splats_ply_binary_layout_and_roundtrip(tmp_path: Path):
     n_pts = 5
-    torch.manual_seed(7)
+    torch_any: Any = torch
+    torch_any.manual_seed(7)
     means = torch.tensor(
         [
             [0.0, 0.0, 1.0],
@@ -102,9 +105,9 @@ def test_export_splats_ply_binary_layout_and_roundtrip(tmp_path: Path):
     # Normals are zero
     np.testing.assert_allclose(arr[1, 3:6], [0.0, 0.0, 0.0], atol=1e-6)
     # f_dc_0..2
-    np.testing.assert_allclose(arr[1, 6:9], sh0[1, 0].numpy(), atol=1e-6)
+    np.testing.assert_allclose(arr[1, 6:9], np.asarray(sh0[1, 0], dtype=np.float32), atol=1e-6)
     # f_rest must be (3, 15) flattened -> R0..14, G0..14, B0..14
-    expected_f_rest = shN[1].numpy().T.reshape(45)
+    expected_f_rest = np.asarray(shN[1], dtype=np.float32).T.reshape(45)
     np.testing.assert_allclose(arr[1, 9:54], expected_f_rest, atol=1e-6)
     # Raw logit opacity and log scales
     assert arr[1, 54] == pytest.approx(1.2, abs=1e-6)
@@ -119,7 +122,8 @@ def test_export_splats_ply_binary_layout_and_roundtrip(tmp_path: Path):
 
 
 def test_gaussian_ssim_11x11_values_and_gradients():
-    torch.manual_seed(0)
+    torch_any: Any = torch
+    torch_any.manual_seed(0)
     img = torch.rand((1, 3, 64, 64), dtype=torch.float32, requires_grad=True)
 
     ssim_same = gaussian_ssim_11x11(img, img.detach())
@@ -144,7 +148,7 @@ def test_gaussian_ssim_11x11_values_and_gradients():
     ssim_cached = gaussian_ssim_11x11(pat, gt_chw, gt_stats=gt_stats)
     assert ssim_cached.item() == pytest.approx(ssim_inv.item(), abs=1e-5)
 
-    loss = 1.0 - gaussian_ssim_11x11(pat, (1.0 - pat).detach())
+    loss: Any = 1.0 - gaussian_ssim_11x11(pat, (1.0 - pat).detach())
     loss.backward()
     assert pat.grad is not None
     assert torch.isfinite(pat.grad).all()
@@ -385,7 +389,6 @@ def test_train_3dgs_scene_cpu_device_guard():
 def test_gui_preset_preservation_and_disabled_state(tmp_path: Path):
     from PySide6.QtWidgets import QApplication
     from src.native_viewer import Native3DWindow
-    from src.presets import PresetManager
 
     app = QApplication.instance() or QApplication([])
     assert app is not None
@@ -419,7 +422,7 @@ def test_load_training_views_reuses_highres_rgb(tmp_path: Path):
     import cv2
 
     writer = cv2.VideoWriter(
-        str(dummy_vid), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (128, 96)
+        str(dummy_vid), cv2.VideoWriter.fourcc(*"mp4v"), 30.0, (128, 96)
     )
     for _ in range(3):
         writer.write(np.zeros((96, 128, 3), dtype=np.uint8))
@@ -452,10 +455,10 @@ def test_train_3dgs_scene_scale_clamp_and_floater_prune():
         [[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]],
         dtype=np.float32,
     )
-    poses = []
-    images = []
-    c2ws = []
-    viewmats = []
+    poses: List[CameraPose] = []
+    images: List[NDArray[Any]] = []
+    c2ws: List[NDArray[Any]] = []
+    viewmats: List[NDArray[Any]] = []
     for i in range(10):
         ang = 2.0 * np.pi * i / 10.0
         eye = np.array([2.0 * np.cos(ang), 0.0, 2.0 * np.sin(ang)], dtype=np.float32)
@@ -511,11 +514,11 @@ def test_splat_scene_sky_dome_render_and_dense_depth_inputs():
         [[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]],
         dtype=np.float32,
     )
-    poses = []
-    images = []
-    c2ws = []
-    viewmats = []
-    view_depths = {}
+    poses: List[CameraPose] = []
+    images: List[NDArray[Any]] = []
+    c2ws: List[NDArray[Any]] = []
+    viewmats: List[NDArray[Any]] = []
+    view_depths: Dict[int, Tuple[NDArray[Any], NDArray[Any]]] = {}
     for i in range(10):
         ang = 2.0 * np.pi * i / 10.0
         eye = np.array([2.0 * np.cos(ang), 0.0, 2.0 * np.sin(ang)], dtype=np.float32)
@@ -585,7 +588,7 @@ def test_set_overview_frames_inward_orbit_inside_outer_clutter_and_linear_path()
     world_up = np.array([0.0, -1.0, 0.0], dtype=np.float32)
 
     # 360 inward orbit of radius 0.5 with outer trees/walls at r = 2.0
-    poses_circle = []
+    poses_circle: List[CameraPose] = []
     for i in range(16):
         ang = 2.0 * np.pi * i / 16.0
         eye = np.array([0.5 * np.cos(ang), 0.0, 0.5 * np.sin(ang)], dtype=np.float64)
@@ -608,7 +611,7 @@ def test_set_overview_frames_inward_orbit_inside_outer_clutter_and_linear_path()
     assert float(np.dot(-c2w_c[:3, 1], world_up)) > 0.1
 
     # Linear trackside walkaround (open angular coverage)
-    poses_lin = []
+    poses_lin: List[CameraPose] = []
     for i in range(12):
         eye = np.array([-2.0 + 0.4 * i, 0.0, -1.5], dtype=np.float64)
         poses_lin.append(CameraPose(r_wc=np.eye(3, dtype=np.float64), t_wc=eye, valid=True))
@@ -636,12 +639,12 @@ def test_build_3dgs_depth_priors_preserves_pose_scale():
     ]
     xyz = np.random.default_rng(5).uniform([-0.4, -0.3, -0.2], [1.8, 0.3, 0.2], size=(120, 3)).astype(np.float32)
 
-    def _fake_est(frames, **_kw):
+    def _fake_est(frames: List[Any], **_kw: Any) -> Tuple[List[NDArray[Any]], List[NDArray[Any]]]:
         depths = [np.full((48, 64), 1.0, dtype=np.float32) for _ in frames]
         masks = [np.ones((48, 64), dtype=bool) for _ in frames]
         return depths, masks
 
-    pipe.depth_engine.estimate_depths = _fake_est
+    setattr(pipe.depth_engine, "estimate_depths", _fake_est)
     dense_xyz, dense_rgb, view_depths = pipe._build_3dgs_depth_priors(
         frames=frames,
         valid_idx=list(range(8)),
@@ -664,7 +667,7 @@ def test_splat_orbit_camera_prevents_underground_floor_clip():
     cam = SplatOrbitCamera()
     world_up = np.array([0.0, -1.0, 0.0], dtype=np.float32)
 
-    poses = []
+    poses: List[CameraPose] = []
     for i in range(16):
         ang = 2.0 * np.pi * i / 16.0
         eye = np.array([0.5 * np.cos(ang), 0.0, 0.5 * np.sin(ang)], dtype=np.float64)
@@ -718,12 +721,12 @@ def test_render_view_near_lens_dissolve_and_aniso_cap():
     shN = np.zeros((n_pts, 8, 3), dtype=np.float32)
 
     sc = SplatScene(
-        means=torch.from_numpy(means),
-        quats=torch.from_numpy(quats),
-        scales=torch.from_numpy(scales),
-        opacities=torch.from_numpy(opacities),
-        sh0=torch.from_numpy(sh0),
-        shN=torch.from_numpy(shN),
+        means=torch.as_tensor(means),
+        quats=torch.as_tensor(quats),
+        scales=torch.as_tensor(scales),
+        opacities=torch.as_tensor(opacities),
+        sh0=torch.as_tensor(sh0),
+        shN=torch.as_tensor(shN),
         sh_degree=2,
         scene_scale=1.0,
         final_splats=n_pts,
@@ -751,7 +754,8 @@ def test_load_splats_ply_and_dot_splat_and_gui_reload(tmp_path: Path):
     from src.native_viewer import Native3DWindow, configure_hidpi
 
     n_pts = 20
-    torch.manual_seed(13)
+    torch_any: Any = torch
+    torch_any.manual_seed(13)
     means = torch.randn((n_pts, 3), dtype=torch.float32) * 0.4
     quats = torch.tile(torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32), (n_pts, 1))
     scales = torch.full((n_pts, 3), -2.2, dtype=torch.float32)
@@ -824,7 +828,10 @@ def test_train_3dgs_scene_exposure_holdout_val_psnr_and_preview():
         [[460.0, 0.0, 320.0], [0.0, 460.0, 180.0], [0.0, 0.0, 1.0]],
         dtype=np.float32,
     )
-    poses, images, c2ws, viewmats = [], [], [], []
+    poses: List[CameraPose] = []
+    images: List[NDArray[Any]] = []
+    c2ws: List[NDArray[Any]] = []
+    viewmats: List[NDArray[Any]] = []
     n_views = 24
     for i in range(n_views):
         ang = 2.0 * np.pi * i / float(n_views)
@@ -858,7 +865,10 @@ def test_train_3dgs_scene_exposure_holdout_val_psnr_and_preview():
     rng = np.random.default_rng(17)
     xyz = rng.uniform(-0.35, 0.35, size=(600, 3)).astype(np.float32)
     rgb = np.full((600, 3), 120, dtype=np.uint8)
-    previews = []
+    previews: List[NDArray[Any]] = []
+
+    def _on_prev(im: NDArray[Any]) -> None:
+        previews.append(im.copy())
 
     sc = train_3dgs_scene(
         views=views,
@@ -874,7 +884,7 @@ def test_train_3dgs_scene_exposure_holdout_val_psnr_and_preview():
         refine_every=100,
         reset_every=500,
         scene_type="outdoor",
-        preview_cb=lambda im: previews.append(im.copy()),
+        preview_cb=_on_prev,
     )
     assert sc.val_psnr_db is not None and np.isfinite(sc.val_psnr_db)
     assert sc.val_psnr_db > 15.0
@@ -919,7 +929,7 @@ def test_load_splats_ply_sh_degree_1_roundtrip(tmp_path: Path):
     assert loaded_sc.sh_degree == 1
     assert loaded_sc.shN.shape == (n_pts, 3, 3)
     np.testing.assert_allclose(
-        loaded_sc.shN[:, 0, :].cpu().numpy(), 0.35, atol=1e-6
+        np.asarray(loaded_sc.shN[:, 0, :].cpu(), dtype=np.float32), 0.35, atol=1e-6
     )
     loaded_sc.release()
 
@@ -931,7 +941,10 @@ def test_train_3dgs_scene_prunes_to_cap_max_near_cap():
         [[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]],
         dtype=np.float32,
     )
-    poses, images, c2ws, viewmats = [], [], [], []
+    poses: List[CameraPose] = []
+    images: List[NDArray[Any]] = []
+    c2ws: List[NDArray[Any]] = []
+    viewmats: List[NDArray[Any]] = []
     for i in range(10):
         ang = 2.0 * np.pi * i / 10.0
         eye = np.array([2.0 * np.cos(ang), 0.0, 2.0 * np.sin(ang)], dtype=np.float32)

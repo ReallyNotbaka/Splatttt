@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -36,14 +37,16 @@ def test_video_fingerprint_determinism_and_invalidation(tmp_path: Path):
 def test_stage1_memmap_roundtrip(tmp_path: Path):
     cache = StageCache(tmp_path)
     s1_key = stage1_cache_key("abc123", 0.0, None, 10, 512, 1024)
-    work_rgb = np.random.randint(0, 255, size=(3, 32, 48, 3), dtype=np.uint8)
+    rng_any: Any = np.random
+    work_rgb = rng_any.randint(0, 255, size=(3, 32, 48, 3), dtype=np.uint8)
     indices = np.array([0, 5, 10], dtype=np.int64)
     timestamps = np.array([0.0, 0.5, 1.0], dtype=np.float64)
     sharpness = np.array([10.0, 12.0, 11.0], dtype=np.float32)
 
     cache.save_stage1(s1_key, work_rgb, indices, timestamps, sharpness, 1920, 1080, 30.0)
-    hr_data = np.random.randint(0, 255, size=(3, 64, 96, 3), dtype=np.uint8)
-    mm_w = cache.create_highres_memmap(s1_key, hr_data.shape)
+    hr_shape: tuple[int, int, int, int] = (3, 64, 96, 3)
+    hr_data = rng_any.randint(0, 255, size=hr_shape, dtype=np.uint8)
+    mm_w = cache.create_highres_memmap(s1_key, hr_shape)
     mm_w[:] = hr_data
     mm_w.flush()
     del mm_w
@@ -60,7 +63,8 @@ def test_stage1_memmap_roundtrip(tmp_path: Path):
     from src.video_ingest import VideoFrame
 
     fr = VideoFrame(index=0, timestamp=0.0, rgb=work_rgb[0], sharpness=10.0, highres_memmap_ref=(loaded["highres_memmap"], 1))
-    assert np.array_equal(fr.get_highres_rgb(), hr_data[1])
+    got_hr = fr.get_highres_rgb()
+    assert got_hr is not None and np.array_equal(got_hr, hr_data[1])
     removed = clear_stage_cache(cache.root)
     assert removed == 1
 
@@ -130,16 +134,17 @@ def test_apply_pose_delta_cpu():
     out_id = _apply_pose_delta(vm, drot, dtrans)
     assert torch.allclose(out_id[0], torch.eye(4))
 
-    loss = (out_id[0, :3, :3] * torch.tensor([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])).sum() + out_id[0, :3, 3].sum()
+    loss: Any = (out_id[0, :3, :3] * torch.tensor([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])).sum() + out_id[0, :3, 3].sum()
     loss.backward()
-    assert torch.isfinite(drot.grad).all() and drot.grad.abs().sum() > 0
-    assert torch.isfinite(dtrans.grad).all() and dtrans.grad.abs().sum() > 0
+    assert drot.grad is not None and torch.isfinite(drot.grad).all() and drot.grad.abs().sum() > 0
+    assert dtrans.grad is not None and torch.isfinite(dtrans.grad).all() and dtrans.grad.abs().sum() > 0
 
     drot_small = torch.tensor([0.01, -0.005, 0.008], dtype=torch.float32)
-    out_small = _apply_pose_delta(vm, drot_small, torch.tensor([0.01, 0.02, -0.01]))
-    R = out_small[0, :3, :3]
+    out_small: torch.Tensor = _apply_pose_delta(vm, drot_small, torch.tensor([0.01, 0.02, -0.01]))
+    R: torch.Tensor = out_small[0, :3, :3]
     assert torch.allclose(R @ R.T, torch.eye(3), atol=1e-5)
-    assert torch.isclose(torch.linalg.det(R), torch.tensor(1.0), atol=1e-5)
+    torch_la: Any = torch.linalg
+    assert torch.isclose(torch_la.det(R), torch.tensor(1.0), atol=1e-5)
 
 
 def test_cli_override_flags_parsing():
@@ -176,9 +181,11 @@ def test_cli_override_flags_parsing():
 
 def test_selective_adam_single_tensor_per_group_invariant():
     """Verify exp_opt / pose_opt param-group dicts satisfy SelectiveAdam's len(group['params']) == 1."""
+    from typing import Dict, List
+
     t1 = torch.zeros((4, 3), requires_grad=True)
     t2 = torch.zeros((4, 3), requires_grad=True)
-    groups = [{"params": [t1], "lr": 1.5e-3}, {"params": [t2], "lr": 1.5e-3}]
+    groups: List[Dict[str, Any]] = [{"params": [t1], "lr": 1.5e-3}, {"params": [t2], "lr": 1.5e-3}]
     for g in groups:
         assert len(g["params"]) == 1
 
@@ -209,7 +216,7 @@ def test_gpu_disk_extraction_non_div16(tmp_path: Path):
         ok, _, _, poses, _, _, _ = estimate_sfm_poses(vd.frames, device="cuda", feature_backend=fb)
         assert ok is True, f"SfM failed for feature_backend={fb}"
         assert sum(p.valid for p in poses) >= 10
-        n_pts = len(LAST_STAGE2_SPARSE_POINTS.get("xyz", [])) if isinstance(LAST_STAGE2_SPARSE_POINTS, dict) else 0
+        n_pts = len(LAST_STAGE2_SPARSE_POINTS.get("xyz", []))
         assert n_pts > 100
 
 
@@ -217,7 +224,8 @@ def test_stage3_3dgs_cache_roundtrip(tmp_path: Path):
     cache = StageCache(tmp_path)
     s3_key = stage3_cache_key("s2_key", "3dgs_base", "indoor", 0.12)
     d_xyz = np.random.randn(100, 3).astype(np.float32)
-    d_rgb = np.random.randint(0, 255, size=(100, 3), dtype=np.uint8)
+    rng_any: Any = np.random
+    d_rgb = rng_any.randint(0, 255, size=(100, 3), dtype=np.uint8)
     vd = [(np.ones((16, 16), dtype=np.float32) * 2.0, np.ones((16, 16), dtype=np.bool_))]
 
     cache.save_stage3_3dgs(s3_key, d_xyz, d_rgb, vd)

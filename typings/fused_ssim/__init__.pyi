@@ -1,0 +1,3 @@
+import torch
+
+def fused_ssim(img1: torch.Tensor, img2: torch.Tensor, padding: str = ..., train: bool = ...) -> torch.Tensor: ...

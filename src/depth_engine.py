@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -9,6 +9,7 @@ os.environ.setdefault("TQDM_DISABLE", "1")
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 import torch
 from src.video_ingest import VideoFrame
@@ -26,32 +27,51 @@ DEPTH_MODELS_OUTDOOR = {
 DEPTH_MODELS = DEPTH_MODELS_INDOOR
 
 
-def _import_da3_class():
+def _noop_args(*_a: Any, **_kw: Any) -> None:
+    return None
+
+
+def _noop_umeyama(pred_ext: Any, _gt_ext: Any, *_a: Any, **_kw: Any) -> Tuple[Any, Any, float, Any]:
+    return (np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32), 1.0, pred_ext)
+
+
+def _import_da3_class() -> Any:
     import sys
     import types
 
     if "depth_anything_3.utils.export" not in sys.modules:
         _exp = types.ModuleType("depth_anything_3.utils.export")
-        _exp.export = lambda *a, **kw: None
+        setattr(_exp, "export", _noop_args)
         sys.modules["depth_anything_3.utils.export"] = _exp
 
     if "depth_anything_3.utils.pose_align" not in sys.modules:
         _pa = types.ModuleType("depth_anything_3.utils.pose_align")
-        _pa.align_poses_umeyama = lambda pred_ext, gt_ext, *a, **kw: (
-            np.eye(3, dtype=np.float32),
-            np.zeros(3, dtype=np.float32),
-            1.0,
-            pred_ext,
-        )
+        setattr(_pa, "align_poses_umeyama", _noop_umeyama)
         sys.modules["depth_anything_3.utils.pose_align"] = _pa
 
     if "pillow_heif" not in sys.modules:
         _ph = types.ModuleType("pillow_heif")
-        _ph.register_heif_opener = lambda *a, **kw: None
+        setattr(_ph, "register_heif_opener", _noop_args)
         sys.modules["pillow_heif"] = _ph
 
     from depth_anything_3.api import DepthAnything3
     return DepthAnything3
+
+
+def _load_da3_with_local_cache(da3_cls: Any, model_id: str) -> Any:
+    # try local HF snapshot first so cached runs skip online hub head requests
+    prev_off = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        return da3_cls.from_pretrained(model_id)
+    except Exception:
+        pass
+    finally:
+        if prev_off is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_off
+    return da3_cls.from_pretrained(model_id)
 
 
 class DepthEngine:
@@ -64,9 +84,9 @@ class DepthEngine:
         self.dtype = torch.float16 if self._is_cuda else torch.float32
         self.model_size = model_size if model_size in DEPTH_MODELS else "large"
         self._loaded_key: Optional[tuple[str, str]] = None
-        self._processor = None
-        self._model = None
-        self._da3_model = None
+        self._processor: Any = None
+        self._model: Any = None
+        self._da3_model: Any = None
         self.last_used_da3: bool = False
         self._da3_model_id: Optional[str] = None
 
@@ -96,7 +116,7 @@ class DepthEngine:
 
         try:
             DepthAnything3 = _import_da3_class()
-            self._da3_model = DepthAnything3.from_pretrained(desired_id).to(self.device).eval()
+            self._da3_model = _load_da3_with_local_cache(DepthAnything3, desired_id).to(self.device).eval()
             self._da3_model_id = desired_id
             return True
         except Exception as e:
@@ -106,7 +126,9 @@ class DepthEngine:
                     if self._is_cuda:
                         torch.cuda.empty_cache()
                     DepthAnything3 = _import_da3_class()
-                    self._da3_model = DepthAnything3.from_pretrained("depth-anything/DA3-BASE").to(self.device).eval()
+                    self._da3_model = _load_da3_with_local_cache(
+                        DepthAnything3, "depth-anything/DA3-BASE"
+                    ).to(self.device).eval()
                     self._da3_model_id = "depth-anything/DA3-BASE"
                     return True
                 except Exception as e2:
@@ -153,15 +175,17 @@ class DepthEngine:
                 hf_logging.set_verbosity_error()
                 hf_logging.disable_progress_bar()
 
+                hf_proc: Any = AutoImageProcessor
+                hf_mod: Any = AutoModelForDepthEstimation
                 model_id = target_dict[cand]
-                self._processor = AutoImageProcessor.from_pretrained(model_id)
+                self._processor = hf_proc.from_pretrained(model_id)
                 try:
-                    self._model = AutoModelForDepthEstimation.from_pretrained(
+                    self._model = hf_mod.from_pretrained(
                         model_id,
                         torch_dtype=self.dtype,
                     ).to(self.device, dtype=self.dtype)
                 except TypeError:
-                    self._model = AutoModelForDepthEstimation.from_pretrained(
+                    self._model = hf_mod.from_pretrained(
                         model_id,
                     ).to(self.device, dtype=self.dtype)
                 self._model.eval()
@@ -192,9 +216,9 @@ class DepthEngine:
         progress_cb: Optional[Callable[[float, str], None]] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
         progress_range: tuple[float, float] = (0.56, 0.68),
-        poses: Optional[List] = None,
-        intrinsics: Optional[np.ndarray] = None,
-    ) -> tuple[List[np.ndarray], List[np.ndarray]]:
+        poses: Optional[List[Any]] = None,
+        intrinsics: Optional[NDArray[Any]] = None,
+    ) -> tuple[List[NDArray[Any]], List[NDArray[Any]]]:
         if not frames:
             return [], []
 
@@ -203,14 +227,28 @@ class DepthEngine:
         target_size = model_size if (model_size and model_size in DEPTH_MODELS) else self.model_size
         use_da3 = (target_size != "small") and (poses is not None and intrinsics is not None and len(poses) == len(frames) and len(frames) >= 2)
         used_da3 = False
+        conf_maps: List[Optional[NDArray[Any]]] = [None] * len(frames)
 
         if use_da3 and self._ensure_da3_loaded(target_size):
+            assert poses is not None and intrinsics is not None and self._da3_model is not None
             used_da3 = True
             n = len(frames)
             target_med_z = 4.5 if is_outdoor else 2.6
             is_da3_large = self._da3_model_id == "depth-anything/DA3-LARGE-1.1"
             da3_res = 644 if is_da3_large else 504
             win_size = min(4 if is_da3_large else 8, n)
+            # avoid WDDM PCIe thrashing when desktop apps hold part of a 6GB card
+            if is_da3_large and self._is_cuda:
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(self.device)
+                    free_gb = float(free_b) / (1024.0**3)
+                    if free_gb < 3.2:
+                        da3_res = 504
+                        win_size = min(3, n)
+                    elif free_gb < 4.0:
+                        da3_res = 560
+                except Exception:
+                    pass
             win_stride = max(1, win_size - 1)
 
             if n <= win_size:
@@ -220,31 +258,40 @@ class DepthEngine:
                 if not win_starts or (win_starts[-1] + win_size) < n:
                     win_starts.append(n - win_size)
 
-            depth_acc = [np.zeros((h, w), dtype=np.float32) for _ in range(n)]
-            w_acc = [np.zeros((h, w), dtype=np.float32) for _ in range(n)]
-            conf_acc = [np.zeros((h, w), dtype=np.float32) for _ in range(n)]
-            cnt_acc = [0] * n
+            depth_acc: Optional[NDArray[Any]] = None
+            w_acc: Optional[NDArray[Any]] = None
+            conf_acc: Optional[NDArray[Any]] = None
+            cnt_acc = np.zeros(n, dtype=np.int32)
+
+            # prebuild PIL + extrinsics once instead of redoing them on every overlapping window
+            pil_all = [Image.fromarray(f.rgb) for f in frames]
+            exts_all = np.zeros((n, 4, 4), dtype=np.float32)
+            for k_e in range(n):
+                r_cw = poses[k_e].r_wc.T
+                exts_all[k_e, :3, :3] = r_cw
+                exts_all[k_e, :3, 3] = -r_cw @ poses[k_e].t_wc
+                exts_all[k_e, 3, 3] = 1.0
+            ixt_base = intrinsics.astype(np.float32)
+            ixts_win_cache: dict[int, NDArray[Any]] = {}
 
             for w_i, start in enumerate(win_starts):
                 if cancel_cb and cancel_cb():
                     raise RuntimeError("build cancelled by user")
                 w_idxs = list(range(start, start + win_size))
-                imgs = [Image.fromarray(frames[k].rgb) for k in w_idxs]
+                imgs = [pil_all[k] for k in w_idxs]
+                exts = exts_all[w_idxs]
+                nw_cur = len(w_idxs)
+                ixts = ixts_win_cache.get(nw_cur)
+                if ixts is None:
+                    ixts = np.repeat(ixt_base[None, :, :], nw_cur, axis=0)
+                    ixts_win_cache[nw_cur] = ixts
 
-                exts = np.zeros((len(w_idxs), 4, 4), dtype=np.float32)
-                for m_i, k in enumerate(w_idxs):
-                    r_cw = poses[k].r_wc.T
-                    t_cw = -r_cw @ poses[k].t_wc
-                    exts[m_i, :3, :3] = r_cw
-                    exts[m_i, :3, 3] = t_cw
-                    exts[m_i, 3, 3] = 1.0
-                ixts = np.repeat(intrinsics.astype(np.float32)[None, :, :], len(w_idxs), axis=0)
-
-                def _run_da3_window(res_px: int):
+                def _run_da3_window(res_px: int) -> Any:
+                    assert self._da3_model is not None
                     with torch.inference_mode():
                         if self._is_cuda:
                             amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-                            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                            with torch.autocast("cuda", dtype=amp_dtype):
                                 return self._da3_model.inference(
                                     image=imgs,
                                     extrinsics=exts,
@@ -284,6 +331,12 @@ class DepthEngine:
 
                 d_win = np.asarray(pred.depth, dtype=np.float32)
                 c_win = np.asarray(pred.conf, dtype=np.float32) if pred.conf is not None else np.ones_like(d_win)
+                if depth_acc is None:
+                    dh_w, dw_w = d_win.shape[1], d_win.shape[2]
+                    depth_acc = np.zeros((n, dh_w, dw_w), dtype=np.float32)
+                    w_acc = np.zeros((n, dh_w, dw_w), dtype=np.float32)
+                    conf_acc = np.zeros((n, dh_w, dw_w), dtype=np.float32)
+                assert depth_acc is not None and w_acc is not None and conf_acc is not None
                 s_win = None
                 if getattr(pred, "extrinsics", None) is not None and len(w_idxs) >= 2:
                     c_in = np.stack([poses[k].t_wc.astype(np.float64) for k in w_idxs], axis=0)
@@ -292,7 +345,7 @@ class DepthEngine:
                         r_p = pred.extrinsics[m_i, :3, :3].astype(np.float64)
                         t_p = pred.extrinsics[m_i, :3, 3].astype(np.float64)
                         c_pr[m_i] = -r_p.T @ t_p
-                    ratios = []
+                    ratios: List[float] = []
                     for a in range(len(w_idxs)):
                         for b in range(a + 1, len(w_idxs)):
                             d_pr = float(np.linalg.norm(c_pr[a] - c_pr[b]))
@@ -301,28 +354,26 @@ class DepthEngine:
                                 ratios.append(d_in / d_pr)
                     if ratios:
                         cand_s = float(np.median(ratios))
-                        med_d = float(np.median(d_win[d_win > 1e-4])) if np.any(d_win > 1e-4) else 1.0
+                        d_sub = d_win[:, ::3, ::3]
+                        med_d = float(np.median(d_sub[d_sub > 1e-4])) if np.any(d_sub > 1e-4) else 1.0
                         if 0.05 < (cand_s * med_d) < 20.0:
                             s_win = cand_s
                 if s_win is None:
-                    med_d = float(np.median(d_win[d_win > 1e-4])) if np.any(d_win > 1e-4) else 1.0
+                    d_sub = d_win[:, ::3, ::3]
+                    med_d = float(np.median(d_sub[d_sub > 1e-4])) if np.any(d_sub > 1e-4) else 1.0
                     s_win = 1.0 / max(med_d, 1e-3)
                 base_scale = float(s_win * target_med_z)
                 win_scale = base_scale
                 if w_i > 0:
                     # Chain this window onto the already-accumulated depth scale so
                     # overlapping frames cannot tear/step between independent windows.
-                    ratio_parts = []
+                    ratio_parts: List[NDArray[Any]] = []
                     for m_i, k in enumerate(w_idxs):
                         if cnt_acc[k] <= 0:
                             continue
-                        prev_d = depth_acc[k] / np.maximum(w_acc[k], 1e-6)
-                        d_r = cv2.resize(
-                            d_win[m_i], (w, h), interpolation=cv2.INTER_LINEAR
-                        ).astype(np.float32)
-                        c_r = cv2.resize(
-                            c_win[m_i], (w, h), interpolation=cv2.INTER_LINEAR
-                        ).astype(np.float32)
+                        prev_d = depth_acc[k, ::3, ::3] / np.maximum(w_acc[k, ::3, ::3], 1e-6)
+                        d_r = d_win[m_i, ::3, ::3]
+                        c_r = c_win[m_i, ::3, ::3]
                         ok = (prev_d > 0.05) & (d_r > 1e-4) & (
                             c_r >= float(np.median(c_r))
                         )
@@ -330,7 +381,7 @@ class DepthEngine:
                             ratio_parts.append(prev_d[ok] / d_r[ok])
                     if ratio_parts:
                         overlap_ratios = np.concatenate(ratio_parts)
-                        if overlap_ratios.size >= 64:
+                        if overlap_ratios.size >= 32:
                             win_scale = float(
                                 np.clip(
                                     np.median(overlap_ratios),
@@ -340,18 +391,18 @@ class DepthEngine:
                             )
                 d_win_scaled = d_win * win_scale
 
+                # accumulate at native DA3 res and resize once per frame in postproc
                 for m_i, k in enumerate(w_idxs):
-                    dk = cv2.resize(d_win_scaled[m_i], (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-                    ck = cv2.resize(c_win[m_i], (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+                    ck = c_win[m_i]
                     wk = np.clip(ck, 0.1, 20.0)
-                    depth_acc[k] += dk * wk
+                    depth_acc[k] += d_win_scaled[m_i] * wk
                     w_acc[k] += wk
                     conf_acc[k] += ck
                     cnt_acc[k] += 1
 
-                # Free the window prediction tensors before the next window peaks.
                 del pred
-                if self._is_cuda:
+                # keep per-window empty_cache on DA3-LARGE so 6GB WDDM doesnt spill over PCIe
+                if self._is_cuda and is_da3_large:
                     torch.cuda.empty_cache()
 
                 if progress_cb:
@@ -364,8 +415,9 @@ class DepthEngine:
             if self._is_cuda:
                 torch.cuda.empty_cache()
 
+            assert depth_acc is not None and w_acc is not None and conf_acc is not None
             raw_metric_depths = [depth_acc[k] / np.maximum(w_acc[k], 1e-6) for k in range(n)]
-            conf_maps = [conf_acc[k] / max(1, cnt_acc[k]) for k in range(n)]
+            conf_maps = [conf_acc[k] / max(1, int(cnt_acc[k])) for k in range(n)]
         else:
             self._ensure_loaded(model_size=target_size, scene_type=scene_type)
             # saturate the 6gb RTX 4050 cleanly (~1.2GB peak at batch=8 for ViT-Base)
@@ -380,32 +432,36 @@ class DepthEngine:
                 else:
                     batch_size = 2
 
-            raw_metric_depths = []
+            raw_metric_depths: List[NDArray[Any]] = []
+            proc: Any = self._processor
+            mdl: Any = self._model
+            assert proc is not None and mdl is not None
             for start in range(0, len(frames), batch_size):
                 if cancel_cb and cancel_cb():
                     raise RuntimeError("build cancelled by user")
 
                 chunk = frames[start : start + batch_size]
                 pil_imgs = [Image.fromarray(f.rgb) for f in chunk]
-                inputs = self._processor(images=pil_imgs, return_tensors="pt")
+                inputs = proc(images=pil_imgs, return_tensors="pt")
                 inputs = {
                     k: v.to(device=self.device, dtype=self.dtype if v.is_floating_point() else v.dtype)
                     for k, v in inputs.items()
                 }
 
                 with torch.inference_mode():
-                    outputs = self._model(**inputs)
+                    outputs = mdl(**inputs)
                     pred = outputs.predicted_depth
 
-                pred_resized = torch.nn.functional.interpolate(
+                torch_f: Any = torch.nn.functional
+                pred_resized: torch.Tensor = torch_f.interpolate(
                     pred.unsqueeze(1).float(),
                     size=(h, w),
                     mode="bilinear",
                     align_corners=False,
                 ).squeeze(1)
 
-                for arr in pred_resized.cpu().numpy():
-                    raw_metric_depths.append(arr.astype(np.float32))
+                for arr in np.asarray(pred_resized.cpu(), dtype=np.float32):
+                    raw_metric_depths.append(np.ascontiguousarray(arr, dtype=np.float32))
 
                 if progress_cb:
                     done = min(len(frames), start + batch_size)
@@ -428,8 +484,7 @@ class DepthEngine:
         fy_eff = float(intrinsics[1, 1]) if intrinsics is not None else f_approx
         y_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
 
-        has_pose_rays = (poses is not None and intrinsics is not None and len(poses) == len(frames))
-        if has_pose_rays:
+        if poses is not None and intrinsics is not None and len(poses) == len(frames):
             uu_d, vv_d = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
             fx_d, fy_d = float(intrinsics[0, 0]), float(intrinsics[1, 1])
             cx_d, cy_d = float(intrinsics[0, 2]), float(intrinsics[1, 2])
@@ -439,13 +494,19 @@ class DepthEngine:
             rx_u = rx_d * inv_rn
             ry_u = ry_d * inv_rn
             rz_u = inv_rn
-            pose_list = poses
+            pose_list: List[Any] = list(poses)
         else:
             rx_u = ry_u = rz_u = None
             pose_list = [None] * len(frames)
 
-        def _postproc_one(args):
+        def _postproc_one(
+            args: Tuple[VideoFrame, NDArray[Any], Optional[NDArray[Any]], Any]
+        ) -> Tuple[NDArray[Any], NDArray[Any]]:
             frame, d_raw, conf_map, pose_k = args
+            if d_raw.shape != (h, w):
+                d_raw = cv2.resize(d_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+            if conf_map is not None and conf_map.shape != (h, w):
+                conf_map = cv2.resize(conf_map, (w, h), interpolation=cv2.INTER_LINEAR)
             if is_outdoor:
                 raw_depth = np.clip(d_raw, 0.35, 65.0).astype(np.float32)
             else:

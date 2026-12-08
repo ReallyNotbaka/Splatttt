@@ -8,24 +8,24 @@ and multi-stage ICP, computing precision, recall, F-score, and median errors.
 from __future__ import annotations
 
 import argparse
-import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from numpy.typing import NDArray
 import open3d as o3d
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 
-def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.ndarray:
+def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> NDArray[Any]:
     """Load mesh or point cloud from file and return (N, 3) numpy array."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"File not found: {p}")
 
     ext = p.suffix.lower()
-    pts: Optional[np.ndarray] = None
+    pts: Optional[NDArray[Any]] = None
 
     # Handle .glb and .gltf with trimesh first for optimal scene/mesh unpacking
     if ext in (".glb", ".gltf"):
@@ -39,14 +39,16 @@ def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.nd
                     loaded = trimesh.util.concatenate(geoms)
             if isinstance(loaded, trimesh.Trimesh):
                 n_samp = min(max_points, max(10_000, len(loaded.vertices) * 2))
-                pts, _ = trimesh.sample.sample_surface(loaded, n_samp)
+                sampled = trimesh.sample.sample_surface(loaded, n_samp)
+                pts = np.asarray(sampled[0], dtype=np.float64)
         except Exception:
             pts = None
 
     if pts is None:
         # Try loading as Open3D triangle mesh first (samples faces uniformly on .ply/.obj meshes)
         try:
-            mesh = o3d.io.read_triangle_mesh(str(p))
+            o3d_io: Any = o3d.io
+            mesh = o3d_io.read_triangle_mesh(p)
             if len(mesh.triangles) > 0:
                 n_sample = min(max_points, max(20_000, len(mesh.triangles)))
                 pcd_sampled = mesh.sample_points_uniformly(number_of_points=n_sample)
@@ -57,7 +59,8 @@ def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.nd
     if pts is None:
         # Try loading as Open3D point cloud
         try:
-            pcd = o3d.io.read_point_cloud(str(p))
+            o3d_io2: Any = o3d.io
+            pcd = o3d_io2.read_point_cloud(p)
             if len(pcd.points) > 0:
                 pts = np.asarray(pcd.points, dtype=np.float64)
                 if ext == ".ply":
@@ -71,13 +74,9 @@ def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.nd
                             from src.gsplat_engine import load_splats_ply
 
                             scene, _, _, _ = load_splats_ply(p, device="cpu")
-                            opac = (
-                                scene.opacities.detach()
-                                .cpu()
-                                .numpy()
-                                .reshape(-1)
-                                .astype(np.float64)
-                            )
+                            opac = np.asarray(
+                                scene.opacities.detach().cpu(), dtype=np.float64
+                            ).reshape(-1)
                             scene.release()
                             if len(opac) == len(pts):
                                 alpha = 1.0 / (
@@ -102,7 +101,7 @@ def load_point_cloud(path: Union[str, Path], max_points: int = 400_000) -> np.nd
     return np.ascontiguousarray(pts, dtype=np.float64)
 
 
-def _compute_heatmap_colors(errors_m: np.ndarray) -> np.ndarray:
+def _compute_heatmap_colors(errors_m: NDArray[Any]) -> NDArray[Any]:
     """Map errors in meters to green (<5cm), yellow (~15cm), red (>30cm) RGB colors."""
     n = len(errors_m)
     colors = np.zeros((n, 3), dtype=np.float64)
@@ -133,7 +132,7 @@ def _compute_heatmap_colors(errors_m: np.ndarray) -> np.ndarray:
     return colors
 
 
-def export_heatmap_ply(out_path: Union[str, Path], pts: np.ndarray, errors_m: np.ndarray) -> None:
+def export_heatmap_ply(out_path: Union[str, Path], pts: NDArray[Any], errors_m: NDArray[Any]) -> None:
     """Save point cloud with colorized error heatmap to .ply file."""
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -142,7 +141,8 @@ def export_heatmap_ply(out_path: Union[str, Path], pts: np.ndarray, errors_m: np
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
     pcd.colors = o3d.utility.Vector3dVector(colors)
-    o3d.io.write_point_cloud(str(p), pcd)
+    o3d_io_w: Any = o3d.io
+    o3d_io_w.write_point_cloud(p, pcd)
 
 
 def _extract_above_ground(pcd: o3d.geometry.PointCloud, dist_thresh: float) -> o3d.geometry.PointCloud:
@@ -150,7 +150,7 @@ def _extract_above_ground(pcd: o3d.geometry.PointCloud, dist_thresh: float) -> o
     if len(pcd.points) < 50:
         return pcd
     try:
-        plane_model, inliers = pcd.segment_plane(
+        _, inliers = pcd.segment_plane(
             distance_threshold=dist_thresh, ransac_n=3, num_iterations=1000
         )
         if len(inliers) >= int(0.25 * len(pcd.points)) and (len(pcd.points) - len(inliers)) >= 150:
@@ -161,11 +161,11 @@ def _extract_above_ground(pcd: o3d.geometry.PointCloud, dist_thresh: float) -> o
 
 
 def evaluate_against_gt(
-    pred_pts: np.ndarray,
-    gt_pts: np.ndarray,
+    pred_pts: NDArray[Any],
+    gt_pts: NDArray[Any],
     thresholds: Tuple[float, ...] = (0.05, 0.10, 0.20, 0.30),
     roi_margin: float = 0.5,
-) -> Dict[str, Union[float, int, dict, list]]:
+) -> Dict[str, Any]:
     """Align pred_pts to gt_pts via 7-DoF Sim(3) and compute accuracy metrics."""
     pred_pts = np.asarray(pred_pts, dtype=np.float64)
     gt_pts = np.asarray(gt_pts, dtype=np.float64)
@@ -194,11 +194,12 @@ def evaluate_against_gt(
         pcd_gt_obj = pcd_gt_down
     pcd_gt_obj.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 4.0, max_nn=35))
     gt_obj_pts = np.asarray(pcd_gt_obj.points)
-    tree_gt_obj = cKDTree(gt_obj_pts)
+    tree_gt_obj = KDTree(gt_obj_pts)
     gt_obj_min = np.min(gt_obj_pts, axis=0)
     gt_obj_max = np.max(gt_obj_pts, axis=0)
 
-    fpfh_gt = o3d.pipelines.registration.compute_fpfh_feature(
+    o3d_reg: Any = o3d.pipelines.registration
+    fpfh_gt = o3d_reg.compute_fpfh_feature(
         pcd_gt_obj, o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 5.5, max_nn=100)
     )
 
@@ -250,7 +251,7 @@ def evaluate_against_gt(
             pcd_pred_obj = pcd_pred_down
         pcd_pred_obj.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 4.0, max_nn=35))
 
-        fpfh_pred = o3d.pipelines.registration.compute_fpfh_feature(
+        fpfh_pred = o3d_reg.compute_fpfh_feature(
             pcd_pred_obj, o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 5.5, max_nn=100)
         )
 
@@ -279,7 +280,7 @@ def evaluate_against_gt(
         pts_obj_trans_roi = pts_obj_trans[in_gt_box] if np.sum(in_gt_box) >= 10 else pts_obj_trans
 
         d_p2g_cand, _ = tree_gt_obj.query(pts_obj_trans_roi, workers=-1)
-        tree_cand_down = cKDTree(pts_obj_trans_roi)
+        tree_cand_down = KDTree(pts_obj_trans_roi)
         d_g2p_cand, _ = tree_cand_down.query(gt_obj_pts, workers=-1)
         cand_dist_thresh = voxel_size * 2.5
         p_cand = float(np.mean(d_p2g_cand < cand_dist_thresh))
@@ -339,7 +340,8 @@ def evaluate_against_gt(
         )
 
         try:
-            icp_res = o3d.pipelines.registration.registration_icp(
+            o3d_reg: Any = o3d.pipelines.registration
+            icp_res = o3d_reg.registration_icp(
                 pcd_stage_down,
                 pcd_gt_icp,
                 stage_dist,
@@ -350,7 +352,7 @@ def evaluate_against_gt(
             s_step = float(np.cbrt(np.abs(np.linalg.det(icp_res.transformation[:3, :3]))))
             if allow_scale and (s_step < 0.78 or s_step > 1.28):
                 # Fall back to rigid ICP for this stage
-                icp_res = o3d.pipelines.registration.registration_icp(
+                icp_res = o3d_reg.registration_icp(
                     pcd_stage_down,
                     pcd_gt_icp,
                     stage_dist,
@@ -382,10 +384,10 @@ def evaluate_against_gt(
     else:
         pred_roi = pred_aligned
 
-    # 5. Distance and error evaluation via cKDTree
-    gt_tree = cKDTree(gt_pts)
-    pred_roi_tree = cKDTree(pred_roi)
-    pred_full_tree = cKDTree(pred_aligned)
+    # 5. Distance and error evaluation via KDTree
+    gt_tree = KDTree(gt_pts)
+    pred_roi_tree = KDTree(pred_roi)
+    pred_full_tree = KDTree(pred_aligned)
 
     d_p2g_roi, _ = gt_tree.query(pred_roi, workers=-1)
     d_g2p_roi, _ = pred_roi_tree.query(gt_pts, workers=-1)
@@ -401,7 +403,7 @@ def evaluate_against_gt(
     med_g2p_full = float(np.median(d_g2p_full) * 100.0)
     chamfer_full = float((np.mean(d_p2g_full) + np.mean(d_g2p_full)) * 0.5 * 100.0)
 
-    eval_result: Dict[str, Union[float, int, dict, list]] = {
+    eval_result: Dict[str, Any] = {
         "scale": total_scale,
         "fitness": last_fitness,
         "inlier_rmse": last_rmse,
@@ -458,7 +460,7 @@ def evaluate_against_gt(
     return eval_result
 
 
-def print_summary_table(results: Dict[str, Union[float, int, dict, list]], thresholds: Tuple[float, ...]) -> None:
+def print_summary_table(results: Dict[str, Any], thresholds: Tuple[float, ...]) -> None:
     """Print clean summary table of Tanks & Temples metrics."""
     print("\n" + "=" * 70)
     print(" GROUND-TRUTH 3D RECONSTRUCTION EVALUATION (Tanks & Temples Protocol)")
@@ -468,20 +470,20 @@ def print_summary_table(results: Dict[str, Union[float, int, dict, list]], thres
     print(f" Evaluated Points:    ROI: {results['roi_points']:,} / Total: {results['total_pred_points']:,}")
     print("-" * 70)
     print(" ROI Metrics (Cropped to GT AABB + margin):")
-    print(f"   Median P2G Error:  {results['roi']['median_p2g_cm']:.2f} cm")  # type: ignore
-    print(f"   Median G2P Error:  {results['roi']['median_g2p_cm']:.2f} cm")  # type: ignore
-    print(f"   Mean Chamfer Error:{results['roi']['mean_chamfer_cm']:.2f} cm")  # type: ignore
+    print(f"   Median P2G Error:  {results['roi']['median_p2g_cm']:.2f} cm")
+    print(f"   Median G2P Error:  {results['roi']['median_g2p_cm']:.2f} cm")
+    print(f"   Mean Chamfer Error:{results['roi']['mean_chamfer_cm']:.2f} cm")
     print("-" * 70)
     print(f" {'Threshold':<12} | {'Precision':<12} | {'Recall':<12} | {'F-Score':<12}")
     print("-" * 70)
     for th in thresholds:
         th_key = f"{th:.2f}"
-        p = results.get(f"precision_{th_key}", 0.0)
-        r = results.get(f"recall_{th_key}", 0.0)
-        f = results.get(f"f_score_{th_key}", 0.0)
+        p = float(results.get(f"precision_{th_key}", 0.0))
+        r = float(results.get(f"recall_{th_key}", 0.0))
+        f = float(results.get(f"f_score_{th_key}", 0.0))
         print(f" {th*100:4.1f} cm ({th:.2f}m) | {p*100:9.2f}%   | {r*100:9.2f}%   | {f*100:9.2f}%")
     print("-" * 70)
-    print(f" Full-Scene Median Error: {results['full']['median_p2g_cm']:.2f} cm")  # type: ignore
+    print(f" Full-Scene Median Error: {results['full']['median_p2g_cm']:.2f} cm")
     print("=" * 70 + "\n")
 
 

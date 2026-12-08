@@ -1,0 +1,3 @@
+from typing import Any, Iterable
+
+def concatenate(a: Iterable[Any], **kwargs: Any) -> Any: ...

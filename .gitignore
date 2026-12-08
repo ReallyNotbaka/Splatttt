@@ -32,5 +32,6 @@ scratch/
 # OS & IDE metadata
 .DS_Store
 Thumbs.db
-.vscode/
+.vscode/*
+!.vscode/settings.json
 .idea/

@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import pycolmap
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 from scipy.spatial.transform import Rotation, Slerp
 import torch
 import torch.nn.functional as F
@@ -17,23 +18,25 @@ from src.video_ingest import VideoFrame
 
 @dataclass
 class CameraPose:
-    r_wc: np.ndarray  # 3x3 camera-to-world rotation (COLMAP: +X right, +Y down, +Z forward)
-    t_wc: np.ndarray  # 3D camera center in world space
+    r_wc: NDArray[Any]  # 3x3 camera-to-world rotation (COLMAP: +X right, +Y down, +Z forward)
+    t_wc: NDArray[Any]  # 3D camera center in world space
     scale: float = 1.0
     shift: float = 0.0
     valid: bool = True
 
 
 LAST_STAGE2_TELEMETRY: Dict[str, Any] = {}
-LAST_STAGE2_SPARSE_POINTS: Dict[str, np.ndarray] = {}
+LAST_STAGE2_SPARSE_POINTS: Dict[str, NDArray[Any]] = {}
 
 
 def _build_sift_anchor_pairs(
     m: int,
     des_gpu: Optional[List[Optional[torch.Tensor]]] = None,
     device: str = "cpu",
+    coarse_ratio: float = 0.75,
 ) -> List[tuple[int, int]]:
-    if m <= 165:
+    # all-pairs is cheap when m <= 70 (<= 2415 pairs); above that filter non-sequential loops
+    if m <= 70 or (not des_gpu and m <= 165):
         return [(i, j) for i in range(m) for j in range(i + 1, m)]
 
     pairs: set[tuple[int, int]] = set()
@@ -78,14 +81,16 @@ def _build_sift_anchor_pairs(
             good = (
                 valid_mask[i].unsqueeze(1)
                 & (top2[:, :, 0] > 0.72)
-                & ((d1 / d2) < 0.75)
+                & ((d1 / d2) < coarse_ratio)
             )
             counts = good.sum(dim=0)
             k_pick = min(14, n_prev)
             top_c, top_j = torch.topk(counts, k=k_pick)
-            for c_val, j_val in zip(top_c.tolist(), top_j.tolist()):
-                if c_val >= 4:
-                    pairs.add((int(j_val), i))
+            top_c_arr = np.asarray(top_c.cpu(), dtype=np.int64)
+            top_j_arr = np.asarray(top_j.cpu(), dtype=np.int64)
+            for idx_k in range(len(top_c_arr)):
+                if int(top_c_arr[idx_k]) >= 4:
+                    pairs.add((int(top_j_arr[idx_k]), i))
 
     del sub_bank, valid_mask
     return sorted(pairs)
@@ -93,7 +98,7 @@ def _build_sift_anchor_pairs(
 
 def _project_colmap_point(
     cam: Any,
-    xyz_c: np.ndarray,
+    xyz_c: NDArray[Any],
     f_fallback: Optional[float] = None,
     cx_fallback: Optional[float] = None,
     cy_fallback: Optional[float] = None,
@@ -141,7 +146,9 @@ def _count_good_reg_images(
         and cam_params is not None
         and len(cam_params) == 4
     )
+    f_cam = cx_cam = cy_cam = k1_cam = 0.0
     if fast_radial:
+        assert cam_params is not None
         f_cam, cx_cam, cy_cam, k1_cam = (
             float(cam_params[0]),
             float(cam_params[1]),
@@ -162,8 +169,8 @@ def _count_good_reg_images(
         t_cw = np.asarray(cfw.translation, dtype=np.float64)
 
         if fast_radial:
-            xyz_list = []
-            xy_list = []
+            xyz_list: List[Any] = []
+            xy_list: List[Any] = []
             for p2d in im.points2D:
                 if p2d.has_point3D() and p2d.point3D_id in pts3d:
                     xyz_list.append(pts3d[p2d.point3D_id].xyz)
@@ -186,7 +193,7 @@ def _count_good_reg_images(
             if float(np.median(errs)) <= max_med_reproj:
                 good_imgs += 1
         else:
-            reprojs = []
+            reprojs: List[float] = []
             for p2d in im.points2D:
                 if p2d.has_point3D() and p2d.point3D_id in pts3d:
                     p3 = pts3d[p2d.point3D_id]
@@ -206,7 +213,7 @@ def _trajectory_jump_stats(rec: Optional[pycolmap.Reconstruction]) -> tuple[int,
     """Return (num_teleport_jumps, max_to_median_step_ratio) across time-ordered registered anchors."""
     if rec is None or rec.num_reg_images() < 6:
         return 0, 1.0
-    ordered = []
+    ordered: List[Tuple[int, NDArray[Any]]] = []
     for im in rec.images.values():
         if not getattr(im, "has_pose", True):
             continue
@@ -257,17 +264,18 @@ def _run_gpu_matched_colmap_sfm(
             if progress_cb:
                 progress_cb(0.32, f"extracting {active_backend.upper()} features for {m} anchor keyframes...")
             t0_sift = time.perf_counter()
-            ext_res = []
+            ext_res: Optional[List[Tuple[NDArray[Any], Optional[NDArray[Any]]]]] = []
             if active_backend == "aliked":
-                from lightglue import ALIKED  # type: ignore
+                from lightglue import ALIKED
 
-                extractor = ALIKED(max_num_keypoints=2048).eval().to(device)
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+                aliked_cls: Any = ALIKED
+                extractor: Any = aliked_cls(max_num_keypoints=2048).eval().to(device)
+                with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
                     for fr in anchor_frames:
-                        img_t = torch.from_numpy(fr.rgb).to(device=device, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
+                        img_t = torch.as_tensor(fr.rgb).to(device=device, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
                         feats = extractor.extract(img_t)
-                        kps = feats["keypoints"][0].detach().float().cpu().numpy()
-                        des = feats["descriptors"][0].detach().float().cpu().numpy()
+                        kps = np.asarray(feats["keypoints"][0].detach().float().cpu(), dtype=np.float32)
+                        des = np.asarray(feats["descriptors"][0].detach().float().cpu(), dtype=np.float32)
                         valid_kp = (kps[:, 0] >= 0) & (kps[:, 0] < w) & (kps[:, 1] >= 0) & (kps[:, 1] < h)
                         kps, des = kps[valid_kp], des[valid_kp]
                         if len(kps) < 8:
@@ -279,24 +287,25 @@ def _run_gpu_matched_colmap_sfm(
             else:
                 import kornia.feature as KF  # type: ignore
 
-                extractor = KF.DISK.from_pretrained("depth").eval().to(device)
+                kf_mod: Any = KF
+                extractor = kf_mod.DISK.from_pretrained("depth").eval().to(device)
                 disk_bs = 8
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+                with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
                     for b0 in range(0, m, disk_bs):
                         if cancel_cb and cancel_cb():
                             raise RuntimeError("build cancelled by user")
                         chunk_fr = anchor_frames[b0 : b0 + disk_bs]
                         imgs_np = np.stack([fr.rgb for fr in chunk_fr], axis=0)
                         imgs_t = (
-                            torch.from_numpy(imgs_np)
+                            torch.as_tensor(imgs_np)
                             .to(device=device, dtype=torch.float32)
                             .permute(0, 3, 1, 2)
                             / 255.0
                         )
                         feats_batch = extractor(imgs_t, n=2048, pad_if_not_divisible=True)
                         for feats in feats_batch:
-                            kps = feats.keypoints.detach().float().cpu().numpy()
-                            des = feats.descriptors.detach().float().cpu().numpy()
+                            kps = np.asarray(feats.keypoints.detach().float().cpu(), dtype=np.float32)
+                            des = np.asarray(feats.descriptors.detach().float().cpu(), dtype=np.float32)
                             valid_kp = (kps[:, 0] >= 0) & (kps[:, 0] < w) & (kps[:, 1] >= 0) & (kps[:, 1] < h)
                             kps, des = kps[valid_kp], des[valid_kp]
                             if len(kps) < 8:
@@ -322,12 +331,12 @@ def _run_gpu_matched_colmap_sfm(
         t0_sift = time.perf_counter()
 
         def _ext_one(fr: VideoFrame):
-            sift = cv2.SIFT_create(nfeatures=2048)
+            sift = cv2.SIFT.create(nfeatures=2048)
             gray = cv2.cvtColor(fr.rgb, cv2.COLOR_RGB2GRAY)
-            kps, des = sift.detectAndCompute(gray, None)
-            if not kps or des is None or len(kps) < 8:
+            kps, des = sift.detectAndCompute(gray, np.empty(0, dtype=np.uint8))
+            if not kps or getattr(des, "size", 0) == 0 or len(kps) < 8:
                 return np.zeros((0, 2), dtype=np.float32), None
-            xy = np.float32([kp.pt for kp in kps])
+            xy = np.asarray([kp.pt for kp in kps], dtype=np.float32)
             des_l1 = des / (np.sum(des, axis=1, keepdims=True) + 1e-7)
             rsift = np.sqrt(des_l1).astype(np.float32)
             return xy, rsift
@@ -346,64 +355,20 @@ def _run_gpu_matched_colmap_sfm(
     des_gpu: List[Optional[torch.Tensor]] = []
     for _, rs in ext_res:
         if rs is not None and len(rs) >= 8:
-            t = torch.from_numpy(rs).to(device=device, dtype=match_dtype)
+            t = torch.as_tensor(rs).to(device=device, dtype=match_dtype)
             des_gpu.append(F.normalize(t, dim=-1))
         else:
             des_gpu.append(None)
 
-    pair_list = _build_sift_anchor_pairs(m, des_gpu, device)
-    if device == "cuda" and m > 60 and len(pair_list) > 2500:
-        d_dim_c = next((int(d.shape[1]) for d in des_gpu if d is not None), 128)
-        k_sub_c = 256
-        sub_bank_c = torch.zeros((m, k_sub_c, d_dim_c), dtype=match_dtype, device=device)
-        valid_mask_c = torch.zeros((m, k_sub_c), dtype=torch.bool, device=device)
-        for idx_c, d_c in enumerate(des_gpu):
-            if d_c is not None and len(d_c) >= 8:
-                sub_c = (
-                    d_c[torch.linspace(0, len(d_c) - 1, k_sub_c, device=device).long()]
-                    if len(d_c) > k_sub_c
-                    else d_c
-                )
-                sub_bank_c[idx_c, : len(sub_c)] = sub_c
-                valid_mask_c[idx_c, : len(sub_c)] = True
-        coarse_pairs: set[tuple[int, int]] = set()
-        for i_c in range(m):
-            for j_c in range(i_c + 1, min(m, i_c + 10)):
-                coarse_pairs.add((i_c, j_c))
-            for step_c in (16, 32, 64):
-                if i_c + step_c < m:
-                    coarse_pairs.add((i_c, i_c + step_c))
-        coarse_ratio = 0.85 if active_backend in ("aliked", "disk") else 0.75
-        with torch.inference_mode():
-            for i_c in range(11, m):
-                if not torch.any(valid_mask_c[i_c]):
-                    continue
-                n_prev_c = i_c - 10
-                prev_flat_c = sub_bank_c[:n_prev_c].reshape(n_prev_c * k_sub_c, d_dim_c)
-                sim_c = torch.matmul(sub_bank_c[i_c], prev_flat_c.T).view(k_sub_c, n_prev_c, k_sub_c)
-                sim_c.masked_fill_(~valid_mask_c[:n_prev_c].unsqueeze(0), -1.0)
-                top2_c = torch.topk(sim_c, k=2, dim=2).values
-                d1_c = (1.0 - top2_c[:, :, 0].float()).clamp(min=1e-6)
-                d2_c = (1.0 - top2_c[:, :, 1].float()).clamp(min=1e-6)
-                good_c = (
-                    valid_mask_c[i_c].unsqueeze(1)
-                    & (top2_c[:, :, 0] > 0.72)
-                    & ((d1_c / d2_c) < coarse_ratio)
-                )
-                counts_c = good_c.sum(dim=0)
-                top_cnt, top_j = torch.topk(counts_c, k=min(14, n_prev_c))
-                for c_val, j_val in zip(top_cnt.tolist(), top_j.tolist()):
-                    if c_val >= 4:
-                        coarse_pairs.add((int(j_val), i_c))
-        del sub_bank_c, valid_mask_c
-        pair_list = sorted(coarse_pairs)
+    coarse_ratio = 0.85 if active_backend in ("aliked", "disk") else 0.75
+    pair_list = _build_sift_anchor_pairs(m, des_gpu, device, coarse_ratio=coarse_ratio)
     meta["pairs_tested"] = len(pair_list)
 
     if progress_cb:
         progress_cb(0.36, f"GPU matching {len(pair_list):,} anchor pairs on {device}...")
 
     t0_match = time.perf_counter()
-    gpu_matches: Dict[tuple[int, int], np.ndarray] = {}
+    gpu_matches: Dict[tuple[int, int], NDArray[Any]] = {}
     if active_backend in ("aliked", "disk"):
         ratio_lim = 0.85
     else:
@@ -414,7 +379,8 @@ def _run_gpu_matched_colmap_sfm(
         valid_lens = [len(d) for d in des_gpu if d is not None]
         if device == "cuda" and valid_lens and len(pair_list) > 0:
             max_k = max(valid_lens)
-            des_pad = torch.zeros((m, max_k, 128), device=device, dtype=match_dtype)
+            d_dim_pad = next((int(d.shape[1]) for d in des_gpu if d is not None), 128)
+            des_pad = torch.zeros((m, max_k, d_dim_pad), device=device, dtype=match_dtype)
             lengths = torch.zeros((m,), device=device, dtype=torch.long)
             for idx_m, d_t in enumerate(des_gpu):
                 if d_t is not None:
@@ -429,8 +395,8 @@ def _run_gpu_matched_colmap_sfm(
                 if cancel_cb and cancel_cb():
                     raise RuntimeError("build cancelled by user")
                 chunk = pairs_arr[s0 : s0 + batch_sz]
-                ia_t = torch.from_numpy(chunk[:, 0]).to(device)
-                ib_t = torch.from_numpy(chunk[:, 1]).to(device)
+                ia_t = torch.as_tensor(chunk[:, 0]).to(device)
+                ib_t = torch.as_tensor(chunk[:, 1]).to(device)
                 da_b = des_pad[ia_t]
                 db_b = des_pad[ib_t]
                 la = lengths[ia_t]
@@ -444,13 +410,14 @@ def _run_gpu_matched_colmap_sfm(
                 matched_a = torch.gather(best_a_for_b, 1, top2_i[:, :, 0])
                 valid_row = (row_ar < la.view(-1, 1)) & (la.view(-1, 1) > 0) & (lb.view(-1, 1) > 0)
                 mask = valid_row & ((d1 / d2) < ratio_lim) & (matched_a == row_ar)
-                counts = mask.sum(dim=1).cpu().tolist()
+                counts_arr = np.asarray(mask.sum(dim=1).cpu(), dtype=np.int64)
+                counts: List[int] = [int(c) for c in counts_arr]
                 good_rows = [r for r, c in enumerate(counts) if c >= min_matches]
                 if good_rows:
                     gr_t = torch.tensor(good_rows, device=device)
                     nz = mask[gr_t].nonzero(as_tuple=False)
                     kb_ids = top2_i[gr_t, :, 0][nz[:, 0], nz[:, 1]].to(torch.uint32)
-                    stacked = torch.stack([nz[:, 1].to(torch.uint32), kb_ids], dim=1).cpu().numpy()
+                    stacked = np.asarray(torch.stack([nz[:, 1].to(torch.uint32), kb_ids], dim=1).cpu(), dtype=np.uint32)
                     splits = np.cumsum([counts[r] for r in good_rows[:-1]])
                     parts = np.split(stacked, splits) if len(good_rows) > 1 else [stacked]
                     for r_i, m_arr in zip(good_rows, parts):
@@ -475,24 +442,24 @@ def _run_gpu_matched_colmap_sfm(
                 idx_a = ar[keep]
                 if len(idx_a) >= min_matches:
                     idx_b = top2_i[keep, 0]
-                    gpu_matches[(a, b)] = (
-                        torch.stack([idx_a, idx_b], dim=-1).cpu().numpy().astype(np.uint32)
+                    gpu_matches[(a, b)] = np.asarray(
+                        torch.stack([idx_a, idx_b], dim=-1).cpu(), dtype=np.uint32
                     )
 
     # Redundant non-sequential pair pruning (after GPU matching) cuts DB writes,
-    # CPU verification and mapping view-graph cost on long anchor runs.
+    # CPU verification and mapping view-graph cost without breaking loop closures.
     if m > 60 and len(gpu_matches) > 0:
         kept_pairs = {
-            key for key in gpu_matches.keys() if int(key[1]) - int(key[0]) <= 8
+            key for key in gpu_matches.keys() if int(key[1]) - int(key[0]) <= 9
         }
-        nonsq_by_anchor: Dict[int, list] = {}
+        nonsq_by_anchor: Dict[int, List[Tuple[int, int, int]]] = {}
         for (a, b), m_arr in gpu_matches.items():
-            if int(b) - int(a) <= 8:
+            if int(b) - int(a) <= 9:
                 continue
             nonsq_by_anchor.setdefault(int(a), []).append((len(m_arr), int(a), int(b)))
         for a, lst in nonsq_by_anchor.items():
             lst.sort(key=lambda x: x[0], reverse=True)
-            kept_pairs.update((aa, bb) for _, aa, bb in lst[:8])
+            kept_pairs.update((aa, bb) for _, aa, bb in lst[:10])
         gpu_matches = {k: v for k, v in gpu_matches.items() if k in kept_pairs}
 
     if device == "cuda":
@@ -511,19 +478,7 @@ def _run_gpu_matched_colmap_sfm(
         td_p = Path(td)
         img_dir = td_p / "images"
         img_dir.mkdir()
-        def _write_anchor_jpeg(k_fr):
-            k, fr = k_fr
-            return cv2.imwrite(
-                str(img_dir / f"{k:04d}.jpg"),
-                cv2.cvtColor(fr.rgb, cv2.COLOR_RGB2BGR),
-                [cv2.IMWRITE_JPEG_QUALITY, 90],
-            )
-
-        with ThreadPoolExecutor(
-            max_workers=min(8, os.cpu_count() or 4)
-        ) as jpeg_pool:
-            list(jpeg_pool.map(_write_anchor_jpeg, enumerate(anchor_frames)))
-
+        # colmap verify/mapping use DB keypoints + matches directly, no need to encode 140 jpegs
         db_path = td_p / "db.db"
         pairs_path = td_p / "pairs.txt"
 
@@ -579,18 +534,8 @@ def _run_gpu_matched_colmap_sfm(
             gpo = pycolmap.GlobalPipelineOptions()
             if hasattr(gpo, "random_seed"):
                 gpo.random_seed = 42
-            if hasattr(gpo, "mapper"):
-                if hasattr(gpo.mapper, "ba_num_iterations"):
-                    gpo.mapper.ba_num_iterations = 1
-                if hasattr(gpo.mapper, "ba_skip_fixed_rotation_stage"):
-                    gpo.mapper.ba_skip_fixed_rotation_stage = True
-                if (
-                    hasattr(gpo.mapper, "bundle_adjustment")
-                    and hasattr(gpo.mapper.bundle_adjustment, "ceres")
-                    and hasattr(gpo.mapper.bundle_adjustment.ceres, "solver_options")
-                    and hasattr(gpo.mapper.bundle_adjustment.ceres.solver_options, "max_num_iterations")
-                ):
-                    gpo.mapper.bundle_adjustment.ceres.solver_options.max_num_iterations = 60
+            if hasattr(gpo, "mapper") and hasattr(gpo.mapper, "ba_num_iterations"):
+                gpo.mapper.ba_num_iterations = 2
             try:
                 maps_g = pycolmap.global_mapping(db_path, img_dir, out_global, options=gpo)
                 if maps_g:
@@ -622,9 +567,9 @@ def _run_gpu_matched_colmap_sfm(
         if (
             best_rec is None
             or best_rec.num_reg_images() < max(3, int(0.75 * m))
-            or glomap_good < max(3, int(0.75 * m))
+            or glomap_good < max(3, int(0.95 * m))
             or glomap_jumps >= 2
-            or glomap_max_ratio > 6.5
+            or glomap_max_ratio > 5.0
         ):
             meta["incremental_triggered"] = True
             t0_inc = time.perf_counter()
@@ -637,11 +582,17 @@ def _run_gpu_matched_colmap_sfm(
                     if hasattr(_opt, "random_seed"):
                         _opt.random_seed = 42
                     if hasattr(_opt, "ba_global_frames_ratio"):
-                        _opt.ba_global_frames_ratio = 1.4
+                        _opt.ba_global_frames_ratio = 1.6
                     if hasattr(_opt, "ba_global_points_ratio"):
-                        _opt.ba_global_points_ratio = 1.4
+                        _opt.ba_global_points_ratio = 1.6
                     if hasattr(_opt, "ba_global_max_num_iterations"):
-                        _opt.ba_global_max_num_iterations = 25
+                        _opt.ba_global_max_num_iterations = 20
+                    if hasattr(_opt, "ba_local_max_num_iterations"):
+                        _opt.ba_local_max_num_iterations = 15
+                    if hasattr(_opt, "ba_global_max_refinements"):
+                        _opt.ba_global_max_refinements = 3
+                    if hasattr(_opt, "ba_min_num_residuals_for_cpu_multi_threading"):
+                        _opt.ba_min_num_residuals_for_cpu_multi_threading = 8000
                     if hasattr(_opt, "mapper") and hasattr(_opt.mapper, "ba_global_ignore_redundant_points3D"):
                         _opt.mapper.ba_global_ignore_redundant_points3D = True
                     inc_options = _opt
@@ -669,7 +620,7 @@ def _run_gpu_matched_colmap_sfm(
                     meta["inc_jumps"] = inc_jumps
                     meta["inc_max_step_ratio"] = inc_max_ratio
                     inc_min_ok = inc_good >= max(3, int(0.70 * m))
-                    glomap_teleported = (glomap_jumps >= 2 or glomap_max_ratio > 6.5)
+                    glomap_teleported = (glomap_jumps >= 2 or glomap_max_ratio > 5.0)
                     if (
                         best_rec is None
                         or (glomap_teleported and inc_min_ok and (inc_jumps, inc_max_ratio) < (glomap_jumps, glomap_max_ratio))
@@ -689,10 +640,10 @@ def _run_gpu_matched_colmap_sfm(
 def _localize_non_anchor_frames_chained(
     frames: List[VideoFrame],
     reg_anchors: List[int],
-    anchor_world_obs: Dict[int, tuple[np.ndarray, np.ndarray]],  # anchor_idx -> (uv_2d [K,2], xyz_w [K,3])
+    anchor_world_obs: Dict[int, tuple[NDArray[Any], NDArray[Any]]],  # anchor_idx -> (uv_2d [K,2], xyz_w [K,3])
     raw_poses: List[Optional[CameraPose]],
-    sparse_obs: Dict[int, tuple[np.ndarray, np.ndarray]],
-    k_mat: np.ndarray,
+    sparse_obs: Dict[int, tuple[NDArray[Any], NDArray[Any]]],
+    k_mat: NDArray[Any],
     k1: float,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_cb: Optional[Callable[[], bool]] = None,
@@ -713,10 +664,12 @@ def _localize_non_anchor_frames_chained(
     grays = [cv2.cvtColor(fr.rgb, cv2.COLOR_RGB2GRAY) for fr in frames]
 
     if len(reg_anchors) >= 2:
-        consec_steps = [
-            float(np.linalg.norm(raw_poses[reg_anchors[k + 1]].t_wc - raw_poses[reg_anchors[k]].t_wc))
-            for k in range(len(reg_anchors) - 1)
-        ]
+        consec_steps: List[float] = []
+        for k in range(len(reg_anchors) - 1):
+            p_a = raw_poses[reg_anchors[k]]
+            p_b = raw_poses[reg_anchors[k + 1]]
+            if p_a is not None and p_b is not None:
+                consec_steps.append(float(np.linalg.norm(p_b.t_wc - p_a.t_wc)))
         med_anchor_step = float(np.median(consec_steps)) if consec_steps else 0.10
         avg_frame_gap = max(1.0, float(np.median(np.diff(reg_anchors))))
         med_per_frame_step = med_anchor_step / avg_frame_gap
@@ -728,14 +681,14 @@ def _localize_non_anchor_frames_chained(
     def _step_pnp(
         curr_idx: int,
         next_idx: int,
-        p_curr: np.ndarray,
-        pts_3d: np.ndarray,
-        prev_t_wc: np.ndarray,
-        prev_r_wc: np.ndarray,
+        p_curr: NDArray[Any],
+        pts_3d: NDArray[Any],
+        prev_t_wc: NDArray[Any],
+        prev_r_wc: NDArray[Any],
     ):
         p0 = p_curr.reshape(-1, 1, 2).astype(np.float32)
-        p1, st1, _ = cv2.calcOpticalFlowPyrLK(grays[curr_idx], grays[next_idx], p0, None, winSize=(21, 21), maxLevel=3)
-        p0r, st2, _ = cv2.calcOpticalFlowPyrLK(grays[next_idx], grays[curr_idx], p1, None, winSize=(21, 21), maxLevel=3)
+        p1, st1, _ = cv2.calcOpticalFlowPyrLK(grays[curr_idx], grays[next_idx], p0, np.empty_like(p0), winSize=(21, 21), maxLevel=3)
+        p0r, st2, _ = cv2.calcOpticalFlowPyrLK(grays[next_idx], grays[curr_idx], p1, np.empty_like(p1), winSize=(21, 21), maxLevel=3)
         fb_err = np.linalg.norm((p0 - p0r).reshape(-1, 2), axis=1)
         good = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 1.8)
         if np.sum(good) < 12:
@@ -754,10 +707,10 @@ def _localize_non_anchor_frames_chained(
             confidence=0.995,
             flags=cv2.SOLVEPNP_EPNP,
         )
-        if not ok or inliers is None or len(inliers) < 12:
+        if not ok or getattr(inliers, "size", 0) < 12:
             return None
 
-        inl = inliers.ravel()
+        inl = np.asarray(inliers, dtype=np.intp).ravel()
         try:
             rvec, tvec = cv2.solvePnPRefineLM(pts_3d_good[inl], p_good[inl], k64, dist, rvec, tvec)
         except Exception:
@@ -791,7 +744,7 @@ def _localize_non_anchor_frames_chained(
         return CameraPose(r_wc=r_wc, t_wc=t_wc, valid=True), pts_2d_inl, z_inl, pts_3d_inl
 
     # Define chains forward and backward from each registered anchor
-    chains = []
+    chains: List[Tuple[int, int, int]] = []
     m_reg = len(reg_anchors)
     for idx_k, a in enumerate(reg_anchors):
         # Forward chain
@@ -803,20 +756,24 @@ def _localize_non_anchor_frames_chained(
         if bwd_target < a:
             chains.append((a, bwd_target, -1))
 
-    chain_results: Dict[int, tuple[CameraPose, np.ndarray, np.ndarray, np.ndarray]] = {}
+    chain_results: Dict[int, tuple[CameraPose, NDArray[Any], NDArray[Any], NDArray[Any]]] = {}
 
-    def _execute_chain(args):
+    def _execute_chain(
+        args: Tuple[int, int, int]
+    ) -> List[Tuple[int, CameraPose, NDArray[Any], NDArray[Any], NDArray[Any]]]:
         a_start, target, direction = args
         uv_a, xyz_a = anchor_world_obs[a_start]
         if len(uv_a) < 12:
             return []
+        pose_a = raw_poses[a_start]
+        assert pose_a is not None
         p_curr = uv_a.copy()
         pts_3d = xyz_a.copy()
-        prev_t = raw_poses[a_start].t_wc.copy()
-        prev_r = raw_poses[a_start].r_wc.copy()
+        prev_t = pose_a.t_wc.copy()
+        prev_r = pose_a.r_wc.copy()
 
         curr = a_start
-        local_res = []
+        local_res: List[Tuple[int, CameraPose, NDArray[Any], NDArray[Any], NDArray[Any]]] = []
         while curr != target:
             if cancel_cb and cancel_cb():
                 break
@@ -850,19 +807,21 @@ def _localize_non_anchor_frames_chained(
                 continue
             if cancel_cb and cancel_cb():
                 break
-            cands = []
+            cands: List[int] = []
             for d_off in (-1, 1, -2, 2):
                 nb = f + d_off
                 if 0 <= nb < n and raw_poses[nb] is not None and (nb in chain_results or nb in anchor_world_obs):
                     cands.append(nb)
 
             for neighbor in cands:
+                pose_nb = raw_poses[neighbor]
+                assert pose_nb is not None
                 if neighbor in chain_results:
                     _, p_curr, _, pts_3d = chain_results[neighbor]
                 else:
                     p_curr, pts_3d = anchor_world_obs[neighbor]
-                prev_t = raw_poses[neighbor].t_wc
-                prev_r = raw_poses[neighbor].r_wc
+                prev_t = pose_nb.t_wc
+                prev_r = pose_nb.r_wc
                 res = _step_pnp(neighbor, f, p_curr, pts_3d, prev_t, prev_r)
                 if res is not None:
                     pose_f, p_2d, z_val, pts_3d_val = res
@@ -874,8 +833,8 @@ def _localize_non_anchor_frames_chained(
     # Pass 3: SIFT / Keypoint + PnP Rescue Pass for frames still unlocalized after optical flow
     unreg_pass3 = [i for i in range(n) if raw_poses[i] is None]
     if unreg_pass3 and len(reg_anchors) >= 2:
-        sift_rescuer = cv2.SIFT_create(nfeatures=1200)
-        anchor_des_cache = {}
+        sift_rescuer = cv2.SIFT.create(nfeatures=1200)
+        anchor_des_cache: Dict[int, Optional[tuple[NDArray[Any], NDArray[Any]]]] = {}
 
         def _get_anchor_des(a_idx: int):
             if a_idx in anchor_des_cache:
@@ -884,21 +843,25 @@ def _localize_non_anchor_frames_chained(
             if a_idx in anchor_world_obs:
                 uv_a, xyz_a = anchor_world_obs[a_idx]
                 if len(uv_a) >= 12:
-                    kps_a, des_a = sift_rescuer.detectAndCompute(grays[a_idx], None)
-                    if des_a is not None and len(kps_a) >= 12:
-                        xy_a = np.float32([kp.pt for kp in kps_a])
-                        tree = cKDTree(uv_a)
+                    kps_a, des_a = sift_rescuer.detectAndCompute(grays[a_idx], np.empty(0, dtype=np.uint8))
+                    if getattr(des_a, "size", 0) > 0 and len(kps_a) >= 12:
+                        xy_a = np.asarray([kp.pt for kp in kps_a], dtype=np.float32)
+                        tree = KDTree(uv_a)
                         dists_kd, idxs_kd = tree.query(xy_a, distance_upper_bound=4.0)
-                        valid_kd = dists_kd < 4.0
+                        dists_arr = np.asarray(dists_kd, dtype=np.float64)
+                        idxs_arr = np.asarray(idxs_kd, dtype=np.intp)
+                        valid_kd = dists_arr < 4.0
                         if np.sum(valid_kd) >= 12:
-                            entry = (des_a[valid_kd], xyz_a[idxs_kd[valid_kd]])
+                            entry = (des_a[valid_kd], xyz_a[idxs_arr[valid_kd]])
             anchor_des_cache[a_idx] = entry
             return entry
 
-        consec_steps = [
-            float(np.linalg.norm(raw_poses[reg_anchors[k + 1]].t_wc - raw_poses[reg_anchors[k]].t_wc))
-            for k in range(len(reg_anchors) - 1)
-        ]
+        consec_steps: List[float] = []
+        for k in range(len(reg_anchors) - 1):
+            p_a = raw_poses[reg_anchors[k]]
+            p_b = raw_poses[reg_anchors[k + 1]]
+            if p_a is not None and p_b is not None:
+                consec_steps.append(float(np.linalg.norm(p_b.t_wc - p_a.t_wc)))
         med_anchor_step = float(np.median(consec_steps)) if consec_steps else 0.10
         max_d_near = max(2.5 * med_anchor_step, 0.40)
 
@@ -913,13 +876,13 @@ def _localize_non_anchor_frames_chained(
             if not near_anchors:
                 continue
 
-            kps_f, des_f = sift_rescuer.detectAndCompute(grays[f], None)
-            if des_f is None or len(kps_f) < 12:
+            kps_f, des_f = sift_rescuer.detectAndCompute(grays[f], np.empty(0, dtype=np.uint8))
+            if getattr(des_f, "size", 0) == 0 or len(kps_f) < 12:
                 continue
 
-            xy_f = np.float32([kp.pt for kp in kps_f])
-            all_match_2d = []
-            all_match_3d = []
+            xy_f = np.asarray([kp.pt for kp in kps_f], dtype=np.float32)
+            all_match_2d: List[NDArray[Any]] = []
+            all_match_3d: List[NDArray[Any]] = []
 
             for a_near in near_anchors:
                 cached = _get_anchor_des(a_near)
@@ -940,8 +903,8 @@ def _localize_non_anchor_frames_chained(
                     pts_3d_m, pts_2d_m, k64, dist,
                     iterationsCount=150, reprojectionError=6.0, confidence=0.99, flags=cv2.SOLVEPNP_EPNP
                 )
-                if ok and inliers is not None and len(inliers) >= 12:
-                    inl = inliers.ravel()
+                if ok and getattr(inliers, "size", 0) >= 12:
+                    inl = np.asarray(inliers, dtype=np.intp).ravel()
                     try:
                         rvec, tvec = cv2.solvePnPRefineLM(pts_3d_m[inl], pts_2d_m[inl], k64, dist, rvec, tvec)
                     except Exception:
@@ -952,8 +915,10 @@ def _localize_non_anchor_frames_chained(
                     t_wc = -r_wc @ t_cw
 
                     a_nearest = near_anchors[0]
-                    d_near = float(np.linalg.norm(t_wc - raw_poses[a_nearest].t_wc))
-                    rel_r = r_wc.T @ raw_poses[a_nearest].r_wc
+                    p_nearest = raw_poses[a_nearest]
+                    assert p_nearest is not None
+                    d_near = float(np.linalg.norm(t_wc - p_nearest.t_wc))
+                    rel_r = r_wc.T @ p_nearest.r_wc
                     cos_ang = float(np.clip((np.trace(rel_r) - 1.0) * 0.5, -1.0, 1.0))
                     rot_deg = float(np.degrees(np.arccos(cos_ang)))
                     z_cam_p3 = (pts_3d_m[inl] @ r_cw.T + t_cw[None, :])[:, 2]
@@ -969,7 +934,7 @@ def _localize_non_anchor_frames_chained(
     return localized_count
 
 
-def _compute_gravity_level_rotation(r_wcs: List[np.ndarray]) -> np.ndarray:
+def _compute_gravity_level_rotation(r_wcs: List[NDArray[Any]]) -> NDArray[Any]:
     if len(r_wcs) < 3:
         return np.eye(3, dtype=np.float64)
 
@@ -1005,7 +970,8 @@ def _compute_gravity_level_rotation(r_wcs: List[np.ndarray]) -> np.ndarray:
     if dot < -0.9995:
         return np.diag([1.0, -1.0, -1.0])
 
-    v = np.cross(mean_up, target_up)
+    np_any: Any = np
+    v: NDArray[Any] = np.asarray(np_any.cross(mean_up, target_up), dtype=np.float64)
     s = float(np.linalg.norm(v))
     vx = np.array(
         [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
@@ -1022,7 +988,7 @@ def filter_trajectory_spikes(
     avg_frame_gap: float = 1.0,
     min_anchor_thresh: float = 0.0,
 ) -> tuple[List[int], List[int], int, int]:
-    def _rot_deg(r1: np.ndarray, r2: np.ndarray) -> float:
+    def _rot_deg(r1: NDArray[Any], r2: NDArray[Any]) -> float:
         c = float(np.clip((np.trace(r1.T @ r2) - 1.0) * 0.5, -1.0, 1.0))
         return float(np.degrees(np.arccos(c)))
 
@@ -1034,8 +1000,8 @@ def filter_trajectory_spikes(
         [i for i in anchor_valid_indices if i in clean_indices and raw_poses[i] is not None]
     )
     if len(anchor_valid_indices) >= 3:
-        a_pts_init = np.array([raw_poses[a].t_wc for a in anchor_valid_indices], dtype=np.float64)
-        consec_a = np.linalg.norm(np.diff(a_pts_init, axis=0), axis=1)
+        a_pts_init = np.array([p.t_wc for a in anchor_valid_indices if (p := raw_poses[a]) is not None], dtype=np.float64)
+        consec_a: NDArray[Any] = np.linalg.norm(np.diff(a_pts_init, axis=0), axis=1)
         p75_step = float(np.percentile(consec_a, 75)) if len(consec_a) > 0 else med_anchor_step
         base_thresh = max(2.8 * p75_step, 2.8 * med_anchor_step, min_anchor_thresh)
         max_removals = max(2, len(anchor_valid_indices) // 4)
@@ -1048,23 +1014,30 @@ def filter_trajectory_spikes(
             m_cur = len(anchor_valid_indices)
             for idx_k in range(m_cur):
                 a = anchor_valid_indices[idx_k]
-                ta = raw_poses[a].t_wc
+                pa = raw_poses[a]
+                assert pa is not None
+                ta = pa.t_wc
                 if idx_k == 0:
-                    a_nbr = anchor_valid_indices[1]
-                    d = float(np.linalg.norm(ta - raw_poses[a_nbr].t_wc))
+                    pnbr = raw_poses[anchor_valid_indices[1]]
+                    assert pnbr is not None
+                    d = float(np.linalg.norm(ta - pnbr.t_wc))
                     lim = max(base_thresh * 1.25, 6.0 * p75_step)
                     ratio = d / max(lim, 1e-6)
                 elif idx_k == m_cur - 1:
-                    a_nbr = anchor_valid_indices[m_cur - 2]
-                    d = float(np.linalg.norm(ta - raw_poses[a_nbr].t_wc))
+                    pnbr = raw_poses[anchor_valid_indices[m_cur - 2]]
+                    assert pnbr is not None
+                    d = float(np.linalg.norm(ta - pnbr.t_wc))
                     lim = max(base_thresh * 1.25, 6.0 * p75_step)
                     ratio = d / max(lim, 1e-6)
                 else:
                     a_l = anchor_valid_indices[idx_k - 1]
                     a_r = anchor_valid_indices[idx_k + 1]
+                    pl = raw_poses[a_l]
+                    pr = raw_poses[a_r]
+                    assert pl is not None and pr is not None
                     alpha = float(a - a_l) / float(a_r - a_l)
-                    p_chord = (1.0 - alpha) * raw_poses[a_l].t_wc + alpha * raw_poses[a_r].t_wc
-                    local_chord = float(np.linalg.norm(raw_poses[a_r].t_wc - raw_poses[a_l].t_wc))
+                    p_chord = (1.0 - alpha) * pl.t_wc + alpha * pr.t_wc
+                    local_chord = float(np.linalg.norm(pr.t_wc - pl.t_wc))
                     d = float(np.linalg.norm(ta - p_chord))
                     lim = max(base_thresh, 1.25 * local_chord)
 
@@ -1074,15 +1047,18 @@ def filter_trajectory_spikes(
                     if 2 <= idx_k < m_cur - 2:
                         a_l2 = anchor_valid_indices[idx_k - 2]
                         a_r2 = anchor_valid_indices[idx_k + 2]
+                        pl2 = raw_poses[a_l2]
+                        pr2 = raw_poses[a_r2]
+                        assert pl2 is not None and pr2 is not None
                         alpha2 = float(a - a_l2) / float(a_r2 - a_l2)
-                        p_chord2 = (1.0 - alpha2) * raw_poses[a_l2].t_wc + alpha2 * raw_poses[a_r2].t_wc
-                        chord2 = float(np.linalg.norm(raw_poses[a_r2].t_wc - raw_poses[a_l2].t_wc))
+                        p_chord2 = (1.0 - alpha2) * pl2.t_wc + alpha2 * pr2.t_wc
+                        chord2 = float(np.linalg.norm(pr2.t_wc - pl2.t_wc))
                         d2 = float(np.linalg.norm(ta - p_chord2))
                         lim2 = max(base_thresh * 1.35, 1.35 * chord2)
                         ratio = max(ratio, d2 / max(lim2, 1e-6))
 
                     # Rotation flip guard: anchor snapped >45 deg away from consistent neighbors
-                    rl, rr, ra = raw_poses[a_l].r_wc, raw_poses[a_r].r_wc, raw_poses[a].r_wc
+                    rl, rr, ra = pl.r_wc, pr.r_wc, pa.r_wc
                     if _rot_deg(rl, rr) < 35.0 and min(_rot_deg(ra, rl), _rot_deg(ra, rr)) > 45.0:
                         ratio = max(ratio, 2.0)
 
@@ -1106,31 +1082,39 @@ def filter_trajectory_spikes(
         sorted_anchors = sorted(anchor_valid_indices)
         first_anchor = sorted_anchors[0]
         last_anchor = sorted_anchors[-1]
+        p_first = raw_poses[first_anchor]
+        p_last = raw_poses[last_anchor]
+        assert p_first is not None and p_last is not None
 
         curr_clean = [i for i in clean_indices if raw_poses[i] is not None]
-        to_drop_envelope = set()
+        to_drop_envelope: set[int] = set()
 
         for i in curr_clean:
             if i in clean_anchor_set:
                 continue
+            pi = raw_poses[i]
+            assert pi is not None
             if i < first_anchor:
-                dist_end = float(np.linalg.norm(raw_poses[i].t_wc - raw_poses[first_anchor].t_wc))
+                dist_end = float(np.linalg.norm(pi.t_wc - p_first.t_wc))
                 cap_dist = max(med_anchor_step * 1.5, 0.35 * (abs(i - first_anchor) / max(1.0, avg_frame_gap)) * med_anchor_step)
                 if dist_end > cap_dist:
                     to_drop_envelope.add(i)
             elif i > last_anchor:
-                dist_end = float(np.linalg.norm(raw_poses[i].t_wc - raw_poses[last_anchor].t_wc))
+                dist_end = float(np.linalg.norm(pi.t_wc - p_last.t_wc))
                 cap_dist = max(med_anchor_step * 1.5, 0.35 * (abs(i - last_anchor) / max(1.0, avg_frame_gap)) * med_anchor_step)
                 if dist_end > cap_dist:
                     to_drop_envelope.add(i)
             else:
                 a_left = max(a for a in sorted_anchors if a < i)
                 a_right = min(a for a in sorted_anchors if a > i)
+                pleft = raw_poses[a_left]
+                pright = raw_poses[a_right]
+                assert pleft is not None and pright is not None
                 alpha = float(i - a_left) / float(a_right - a_left)
-                p_ref = (1.0 - alpha) * raw_poses[a_left].t_wc + alpha * raw_poses[a_right].t_wc
-                anchor_chord = float(np.linalg.norm(raw_poses[a_right].t_wc - raw_poses[a_left].t_wc))
+                p_ref = (1.0 - alpha) * pleft.t_wc + alpha * pright.t_wc
+                anchor_chord = float(np.linalg.norm(pright.t_wc - pleft.t_wc))
                 envelope = max(anchor_chord * 0.75, med_anchor_step * 0.55)
-                dist_ref = float(np.linalg.norm(raw_poses[i].t_wc - p_ref))
+                dist_ref = float(np.linalg.norm(pi.t_wc - p_ref))
                 if dist_ref > envelope:
                     to_drop_envelope.add(i)
 
@@ -1145,17 +1129,21 @@ def filter_trajectory_spikes(
         curr_clean = [i for i in clean_indices if raw_poses[i] is not None]
         if len(curr_clean) < 3:
             break
-        to_drop_neighbor = set()
+        to_drop_neighbor: set[int] = set()
         for idx_pos in range(1, len(curr_clean) - 1):
             i = curr_clean[idx_pos]
             if i in clean_anchor_set:
                 continue
             i_prev = curr_clean[idx_pos - 1]
             i_next = curr_clean[idx_pos + 1]
+            pi = raw_poses[i]
+            pp = raw_poses[i_prev]
+            pn = raw_poses[i_next]
+            assert pi is not None and pp is not None and pn is not None
             alpha = float(i - i_prev) / float(i_next - i_prev)
-            p_interp = (1.0 - alpha) * raw_poses[i_prev].t_wc + alpha * raw_poses[i_next].t_wc
-            chord = float(np.linalg.norm(raw_poses[i_next].t_wc - raw_poses[i_prev].t_wc))
-            dev = float(np.linalg.norm(raw_poses[i].t_wc - p_interp))
+            p_interp = (1.0 - alpha) * pp.t_wc + alpha * pn.t_wc
+            chord = float(np.linalg.norm(pn.t_wc - pp.t_wc))
+            dev = float(np.linalg.norm(pi.t_wc - p_interp))
             thresh = max(chord * 1.25, med_anchor_step * 0.65)
             if dev > thresh:
                 to_drop_neighbor.add(i)
@@ -1171,18 +1159,20 @@ def filter_trajectory_spikes(
 
 def _detect_learned_feature_backend(feature_backend: str, device: str) -> str:
     """Return 'aliked', 'disk', or 'sift' based on requested backend, device, and installed packages."""
+    import importlib
+
     req = str(feature_backend or "auto").strip().lower()
     if req == "sift" or not str(device).startswith("cuda"):
         return "sift"
     if req in ("auto", "aliked"):
         try:
-            import lightglue  # noqa: F401
+            importlib.import_module("lightglue")
             return "aliked"
         except Exception:
             pass
     if req in ("auto", "disk"):
         try:
-            import kornia.feature  # noqa: F401
+            importlib.import_module("kornia.feature")
             return "disk"
         except Exception:
             pass
@@ -1196,7 +1186,7 @@ def estimate_sfm_poses(
     cancel_cb: Optional[Callable[[], bool]] = None,
     max_anchors: int = 0,
     feature_backend: str = "auto",
-) -> tuple[bool, np.ndarray, float, List[CameraPose], Dict[int, tuple[np.ndarray, np.ndarray]], int, List[int]]:
+) -> tuple[bool, NDArray[Any], float, List[CameraPose], Dict[int, tuple[NDArray[Any], NDArray[Any]]], int, List[int]]:
     if not frames:
         raise ValueError("no frames passed to estimate_sfm_poses")
 
@@ -1252,7 +1242,7 @@ def estimate_sfm_poses(
     k_mat = np.array([[f_cal, 0.0, cx_cal], [0.0, f_cal, cy_cal], [0.0, 0.0, 1.0]], dtype=np.float32)
 
     # Scale normalization: compute median sparse point depth and scale to 1.0
-    all_raw_z = []
+    all_raw_z: List[float] = []
     for im in rec.images.values():
         if not getattr(im, "has_pose", True):
             continue
@@ -1272,8 +1262,8 @@ def estimate_sfm_poses(
     s_col_norm = 1.0 / max(med_colmap_z, 1e-4)
 
     raw_poses: List[Optional[CameraPose]] = [None] * n
-    sparse_obs: Dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    anchor_world_obs: Dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    sparse_obs: Dict[int, tuple[NDArray[Any], NDArray[Any]]] = {}
+    anchor_world_obs: Dict[int, tuple[NDArray[Any], NDArray[Any]]] = {}
     anchor_valid_indices: List[int] = []
     min_anchors = 18 if len(anchor_indices) >= 20 else 8
 
@@ -1285,7 +1275,9 @@ def estimate_sfm_poses(
         and cam_params_raw is not None
         and len(cam_params_raw) == 4
     )
+    f_raw = cx_raw = cy_raw = k1_raw = 0.0
     if fast_radial_proj:
+        assert cam_params_raw is not None
         f_raw, cx_raw, cy_raw, k1_raw = (
             float(cam_params_raw[0]),
             float(cam_params_raw[1]),
@@ -1307,8 +1299,8 @@ def estimate_sfm_poses(
         r_wc = r_cw.T
         t_wc = -r_wc @ t_cw
 
-        raw_xyz_list = []
-        raw_xy_list = []
+        raw_xyz_list: List[Any] = []
+        raw_xy_list: List[Any] = []
         for p2d in im.points2D:
             if p2d.has_point3D() and p2d.point3D_id in pts3d_map:
                 raw_xyz_list.append(pts3d_map[p2d.point3D_id].xyz)
@@ -1336,7 +1328,7 @@ def estimate_sfm_poses(
             vp = f_raw * vn * radial + cy_raw
             med_reproj = float(np.median(np.hypot(up - xy_ok[:, 0], vp - xy_ok[:, 1])))
         else:
-            reproj_list = []
+            reproj_list: List[float] = []
             for xc_row, xy_row in zip(xyz_c_ok, xy_ok):
                 uv_proj = _project_colmap_point(
                     cam,
@@ -1367,11 +1359,13 @@ def estimate_sfm_poses(
         return False, k_mat, 0.0, [], {}, 0, []
 
     if len(reg_anchors) >= 2:
-        consec_steps = [
-            float(np.linalg.norm(raw_poses[reg_anchors[k + 1]].t_wc - raw_poses[reg_anchors[k]].t_wc))
-            for k in range(len(reg_anchors) - 1)
-        ]
-        med_anchor_step = float(np.median(consec_steps)) if consec_steps else 0.10
+        consec_steps_anc: List[float] = []
+        for k in range(len(reg_anchors) - 1):
+            pa = raw_poses[reg_anchors[k]]
+            pb = raw_poses[reg_anchors[k + 1]]
+            if pa is not None and pb is not None:
+                consec_steps_anc.append(float(np.linalg.norm(pb.t_wc - pa.t_wc)))
+        med_anchor_step = float(np.median(consec_steps_anc)) if consec_steps_anc else 0.10
         avg_frame_gap = max(1.0, float(np.median(np.diff(reg_anchors))))
     else:
         med_anchor_step = 0.10
@@ -1400,10 +1394,12 @@ def estimate_sfm_poses(
         k_mat = np.array([[f, 0.0, w * 0.5], [0.0, f, h * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32)
         return False, k_mat, 0.0, [], {}, 0, []
 
-    all_centers = np.array([raw_poses[i].t_wc for i in reg_indices], dtype=np.float64)
-    med_c = np.median(all_centers, axis=0)
-    dists = np.linalg.norm(all_centers - med_c, axis=1)
-    q25, q50, q75 = np.percentile(dists, [25.0, 50.0, 75.0])
+    all_centers = np.array([p.t_wc for i in reg_indices if (p := raw_poses[i]) is not None], dtype=np.float64)
+    med_c: NDArray[Any] = np.median(all_centers, axis=0)
+    dists: NDArray[Any] = np.linalg.norm(all_centers - med_c, axis=1)
+    q25 = float(np.percentile(dists, 25.0))
+    q50 = float(np.percentile(dists, 50.0))
+    q75 = float(np.percentile(dists, 75.0))
     iqr = max(float(q75 - q25), float(q50) * 0.25, 1e-3)
     dist_cap = float(q75 + 2.2 * iqr)
 
@@ -1412,13 +1408,14 @@ def estimate_sfm_poses(
         clean_indices = reg_indices
     n_anchors_dropped_dist_cap = sum(1 for a in anchor_valid_indices if a not in clean_indices)
 
-    r_grav = _compute_gravity_level_rotation([raw_poses[i].r_wc for i in clean_indices])
-    origin_t = np.median([raw_poses[i].t_wc for i in clean_indices], axis=0)
+    r_grav = _compute_gravity_level_rotation([p.r_wc for i in clean_indices if (p := raw_poses[i]) is not None])
+    origin_t = np.median([p.t_wc for i in clean_indices if (p := raw_poses[i]) is not None], axis=0)
 
     for i in clean_indices:
         p = raw_poses[i]
-        p.r_wc = r_grav @ p.r_wc
-        p.t_wc = r_grav @ (p.t_wc - origin_t)
+        if p is not None:
+            p.r_wc = r_grav @ p.r_wc
+            p.t_wc = r_grav @ (p.t_wc - origin_t)
 
     for i in reg_indices:
         if i not in clean_indices:
@@ -1446,32 +1443,38 @@ def estimate_sfm_poses(
     clean_indices_set = set(clean_indices)
     poses: List[CameraPose] = []
     for i in range(n):
-        if i in clean_indices_set and raw_poses[i] is not None:
-            poses.append(raw_poses[i])
+        p_i = raw_poses[i]
+        if i in clean_indices_set and p_i is not None:
+            poses.append(p_i)
         elif i < clean_indices[0]:
-            nearest = clean_indices[0]
+            p_near = raw_poses[clean_indices[0]]
+            assert p_near is not None
             poses.append(
                 CameraPose(
-                    r_wc=raw_poses[nearest].r_wc.copy(),
-                    t_wc=raw_poses[nearest].t_wc.copy(),
+                    r_wc=p_near.r_wc.copy(),
+                    t_wc=p_near.t_wc.copy(),
                     valid=False,
                 )
             )
         elif i > clean_indices[-1]:
-            nearest = clean_indices[-1]
+            p_near = raw_poses[clean_indices[-1]]
+            assert p_near is not None
             poses.append(
                 CameraPose(
-                    r_wc=raw_poses[nearest].r_wc.copy(),
-                    t_wc=raw_poses[nearest].t_wc.copy(),
+                    r_wc=p_near.r_wc.copy(),
+                    t_wc=p_near.t_wc.copy(),
                     valid=False,
                 )
             )
         else:
             prev_v = max(k for k in clean_indices if k < i)
             next_v = min(k for k in clean_indices if k > i)
+            p_prev = raw_poses[prev_v]
+            p_next = raw_poses[next_v]
+            assert p_prev is not None and p_next is not None
             alpha = float(i - prev_v) / float(next_v - prev_v)
-            t_interp = (1.0 - alpha) * raw_poses[prev_v].t_wc + alpha * raw_poses[next_v].t_wc
-            rots = Rotation.from_matrix([raw_poses[prev_v].r_wc, raw_poses[next_v].r_wc])
+            t_interp = (1.0 - alpha) * p_prev.t_wc + alpha * p_next.t_wc
+            rots = Rotation.from_matrix([p_prev.r_wc, p_next.r_wc])
             slerp = Slerp([0.0, 1.0], rots)
             r_interp = slerp([alpha])[0].as_matrix()
             poses.append(CameraPose(r_wc=r_interp, t_wc=t_interp, valid=False))
@@ -1485,8 +1488,8 @@ def estimate_sfm_poses(
     step_thresh = max(1.8 * med_anchor_step, 0.05)
     for i in range(n):
         if i not in clean_anchor_set and poses[i].valid:
-            valid_ts = []
-            valid_wts = []
+            valid_ts: List[NDArray[Any]] = []
+            valid_wts: List[float] = []
             for offset, wt in zip(w_offsets, w_weights):
                 idx = i + offset
                 if 0 <= idx < n and poses[idx].valid:
@@ -1585,18 +1588,18 @@ def estimate_sfm_poses(
 def align_selected_depths(
     frames: List[VideoFrame],
     selected_indices: List[int],
-    depths_sub: List[np.ndarray],
-    masks_sub: List[np.ndarray],
+    depths_sub: List[NDArray[Any]],
+    masks_sub: List[NDArray[Any]],
     poses: List[CameraPose],
-    sparse_obs: Dict[int, tuple[np.ndarray, np.ndarray]],
-    k_mat: np.ndarray,
+    sparse_obs: Dict[int, tuple[NDArray[Any], NDArray[Any]]],
+    k_mat: NDArray[Any],
     k1_cal: float,
     device: str = "cuda",
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_cb: Optional[Callable[[], bool]] = None,
     scene_type: str = "indoor",
     use_grid_warp: bool = True,
-) -> tuple[List[np.ndarray], List[np.ndarray], List[int]]:
+) -> tuple[List[NDArray[Any]], List[NDArray[Any]], List[int]]:
     m_sub = len(selected_indices)
     if m_sub == 0 or len(depths_sub) == 0:
         return [], [], []
@@ -1611,16 +1614,21 @@ def align_selected_depths(
     if abs(k1_cal) > 1e-4:
         dist = np.array([k1_cal, 0.0, 0.0, 0.0], dtype=np.float64)
         k64 = k_mat.astype(np.float64)
-        map1, map2 = cv2.initUndistortRectifyMap(k64, dist, None, k64, (w, h), cv2.CV_32FC1)
+        map1, map2 = cv2.initUndistortRectifyMap(
+            k64, dist, np.eye(3, dtype=np.float64), k64, (w, h), cv2.CV_32FC1
+        )
 
         def _und_one(k: int):
             idx = selected_indices[k]
-            frames[idx].rgb = cv2.remap(
-                frames[idx].rgb,
-                map1,
-                map2,
-                interpolation=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REPLICATE,
+            frames[idx].rgb = np.asarray(
+                cv2.remap(
+                    frames[idx].rgb,
+                    map1,
+                    map2,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE,
+                ),
+                dtype=np.uint8,
             )
             d_lin = cv2.remap(depths_sub[k], map1, map2, interpolation=cv2.INTER_LINEAR)
             d_nn = cv2.remap(depths_sub[k], map1, map2, interpolation=cv2.INTER_NEAREST)
@@ -1639,7 +1647,8 @@ def align_selected_depths(
                     sparse_obs[idx] = (pts_und, z_arr)
 
     # Compute global_metric_scale from sparse_obs on selected_indices
-    all_mono_z, all_col_z = [], []
+    all_mono_z: List[NDArray[Any]] = []
+    all_col_z: List[NDArray[Any]] = []
     for k, idx in enumerate(selected_indices):
         if idx not in sparse_obs or not poses[idx].valid:
             continue
@@ -1665,7 +1674,10 @@ def align_selected_depths(
     for p in poses:
         p.t_wc = p.t_wc * global_metric_scale
 
-    sp_f_list, sp_uv_list, sp_zm_list, sp_zc_list = [], [], [], []
+    sp_f_list: List[NDArray[Any]] = []
+    sp_uv_list: List[NDArray[Any]] = []
+    sp_zm_list: List[NDArray[Any]] = []
+    sp_zc_list: List[NDArray[Any]] = []
     init_scale = np.ones(m_sub, dtype=np.float32)
 
     for k, idx in enumerate(selected_indices):
@@ -1728,16 +1740,18 @@ def align_selected_depths(
             # Mild inter-frame smoothness: sparse matches from only 6-8 pixels can
             # otherwise jump in scale/shift and double TSDF walls.
             loss_a = loss_a + 0.15 * (log_s_scalar[1:] - log_s_scalar[:-1]).pow(2).mean()
-        loss_a.backward()
-        opt_a.step()
+        loss_a_any: Any = loss_a
+        loss_a_any.backward()
+        opt_a_any: Any = opt_a
+        opt_a_any.step()
 
     with torch.no_grad():
-        s_a_np = torch.exp(log_s_scalar.clamp(-1.2, 1.2)).cpu().numpy()
-        b_a_np = b_scalar.clamp(-shift_cap_a, shift_cap_a).cpu().numpy()
+        s_a_np = np.asarray(torch.exp(log_s_scalar.clamp(-1.2, 1.2)).cpu(), dtype=np.float32)
+        b_a_np = np.asarray(b_scalar.clamp(-shift_cap_a, shift_cap_a).cpu(), dtype=np.float32)
 
     if not use_grid_warp:
         has_anchor = np.zeros(m_sub, dtype=bool)
-        has_anchor[sp_f.cpu().numpy()] = True
+        has_anchor[np.asarray(sp_f.cpu(), dtype=np.int64)] = True
         if np.any(has_anchor) and not np.all(has_anchor):
             anchored_idx = np.where(has_anchor)[0]
             unanchored_idx = np.where(~has_anchor)[0]
@@ -1745,8 +1759,8 @@ def align_selected_depths(
             interp_b = np.interp(unanchored_idx, anchored_idx, b_a_np[anchored_idx])
             s_a_np[unanchored_idx] = np.exp(interp_log_s)
             b_a_np[unanchored_idx] = interp_b
-        s_full = s_a_np[:, None, None]
-        b_full = b_a_np[:, None, None]
+        s_full: NDArray[Any] = s_a_np[:, None, None]
+        b_full: NDArray[Any] = b_a_np[:, None, None]
     else:
         # Build dense 16x10 multi-view ties on selected_indices
         sub_forwards = np.array([poses[idx].r_wc[:, 2] for idx in selected_indices], dtype=np.float32)
@@ -1771,9 +1785,12 @@ def align_selected_depths(
         tie_min = 0.30 if scene_type == "outdoor" else 0.25
         tie_max = 45.0 if scene_type == "outdoor" else 9.0
 
-        mv_i_l, mv_j_l = [], []
-        mv_uvi_l, mv_uvj_l = [], []
-        mv_zi_l, mv_zj_l = [], []
+        mv_i_l: List[NDArray[Any]] = []
+        mv_j_l: List[NDArray[Any]] = []
+        mv_uvi_l: List[NDArray[Any]] = []
+        mv_uvj_l: List[NDArray[Any]] = []
+        mv_zi_l: List[NDArray[Any]] = []
+        mv_zj_l: List[NDArray[Any]] = []
         max_mv_pairs = 160000
         mv_count = 0
 
@@ -1786,12 +1803,12 @@ def align_selected_depths(
             cos_d = sub_forwards @ sub_forwards[k_i]
             d_ti = np.linalg.norm(sub_ts - sub_ts[k_i], axis=-1)
             nbr_scores = cos_d / (1.0 + d_ti / d_sub_scale)
-            cands = [
-                k for k in np.argsort(nbr_scores)[::-1]
-                if k != k_i
-                and poses[selected_indices[k]].valid
-                and cos_d[k] > 0.65
-                and d_ti[k] <= (3.5 * d_sub_scale)
+            cands: List[int] = [
+                int(k) for k in np.argsort(nbr_scores)[::-1].tolist()
+                if int(k) != k_i
+                and poses[selected_indices[int(k)]].valid
+                and cos_d[int(k)] > 0.65
+                and d_ti[int(k)] <= (3.5 * d_sub_scale)
             ]
             baseline_cands = [k for k in cands if d_ti[k] >= 0.08 * med_sub_step]
             if len(baseline_cands) >= 2:
@@ -1799,7 +1816,7 @@ def align_selected_depths(
             if not cands:
                 continue
             pick_pos = [0, 2, 5, 9]
-            chosen_nbrs = []
+            chosen_nbrs: List[int] = []
             for pp in pick_pos:
                 if pp < len(cands):
                     chosen_nbrs.append(cands[pp])
@@ -1851,6 +1868,9 @@ def align_selected_depths(
                 mv_count += cnt
 
         has_mv = len(mv_i_l) > 0
+        mv_i = mv_j = mv_uvi_n = mv_uvj_n = mv_zi = mv_zj = ray_mvi = ray_mvj = r_sub = t_sub = torch.empty(
+            0, device=device
+        )
         if has_mv:
             mv_i = torch.tensor(np.concatenate(mv_i_l), dtype=torch.long, device=device)
             mv_j = torch.tensor(np.concatenate(mv_j_l), dtype=torch.long, device=device)
@@ -1925,39 +1945,39 @@ def align_selected_depths(
             loss_base = 0.8 * (d_ls_clamped.pow(2).mean() + d_sh_clamped.pow(2).mean())
 
             total = loss_colmap + 0.65 * loss_mv + loss_smooth + loss_base
-            total.backward()
-            opt.step()
+            total_any: Any = total
+            total_any.backward()
+            opt_any: Any = opt
+            opt_any.step()
 
         with torch.no_grad():
             final_log_s = (base_log_s_t + d_log_s_grid.clamp(-0.18, 0.18)).clamp(-1.25, 1.25)
             final_shift = (base_b_t + d_shift_grid.clamp(-d_sh_cap, d_sh_cap)).clamp(-shift_cap_b, shift_cap_b)
             s_eval = torch.exp(final_log_s)
             b_eval = final_shift
-            s_full_list, b_full_list = [], []
+            s_full_list: List[NDArray[Any]] = []
+            b_full_list: List[NDArray[Any]] = []
+            torch_f: Any = F
             for st in range(0, m_sub, 64):
-                s_full_list.append(
-                    F.interpolate(s_eval[st : st + 64], size=(h, w), mode="bilinear", align_corners=True)
-                    .squeeze(1)
-                    .cpu()
-                    .numpy()
-                )
-                b_full_list.append(
-                    F.interpolate(b_eval[st : st + 64], size=(h, w), mode="bilinear", align_corners=True)
-                    .squeeze(1)
-                    .cpu()
-                    .numpy()
-                )
+                s_interp: torch.Tensor = torch_f.interpolate(
+                    s_eval[st : st + 64], size=(h, w), mode="bilinear", align_corners=True
+                ).squeeze(1)
+                b_interp: torch.Tensor = torch_f.interpolate(
+                    b_eval[st : st + 64], size=(h, w), mode="bilinear", align_corners=True
+                ).squeeze(1)
+                s_full_list.append(np.asarray(s_interp.cpu(), dtype=np.float32))
+                b_full_list.append(np.asarray(b_interp.cpu(), dtype=np.float32))
             s_full = np.concatenate(s_full_list, axis=0)
             b_full = np.concatenate(b_full_list, axis=0)
 
-    all_good_zc = sp_zc.cpu().numpy()
+    all_good_zc = np.asarray(sp_zc.cpu(), dtype=np.float32)
     max_col_z = float(np.percentile(all_good_zc, 98.0)) if len(all_good_zc) > 10 else 6.0
     if scene_type == "outdoor":
         depth_ceil = float(np.clip(max_col_z * 1.35, 10.0, 40.0))
     else:
         depth_ceil = float(np.clip(max_col_z * 1.40, 4.0, 9.2))
 
-    world_sparse_pts = []
+    world_sparse_pts: List[NDArray[Any]] = []
     for idx in selected_indices:
         if idx not in sparse_obs or not poses[idx].valid:
             continue
@@ -1975,6 +1995,8 @@ def align_selected_depths(
         world_sparse_pts.append(pw_s)
 
     has_hull = False
+    has_hull = False
+    hull_min = hull_max = np.zeros(3, dtype=np.float32)
     if world_sparse_pts:
         all_w_sp = np.concatenate(world_sparse_pts, axis=0)
         if len(all_w_sp) >= 150:
@@ -1989,7 +2011,7 @@ def align_selected_depths(
     rx_h = (uu_h - cx) / fx
     ry_h = (vv_h - cy) / fy
 
-    aligned_depths_sub: List[np.ndarray] = [None] * m_sub  # type: ignore
+    aligned_depths_sub: List[NDArray[Any]] = [None] * m_sub  # type: ignore
 
     def _warp_one(k: int):
         idx = selected_indices[k]
@@ -2025,9 +2047,9 @@ def align_selected_depths(
         if np.sum(ok) >= 8:
             frame_errs[idx] = float(np.median(np.abs(z_pred_k[ok] - z_true_k[ok])))
 
-    keep_sub_indices = []
-    final_depths = []
-    final_masks = []
+    keep_sub_indices: List[int] = []
+    final_depths: List[NDArray[Any]] = []
+    final_masks: List[NDArray[Any]] = []
     if len(frame_errs) >= 12:
         glob_med_err = float(np.median(list(frame_errs.values())))
         err_cap = max(0.35, glob_med_err * 2.8) if scene_type == "outdoor" else max(0.18, glob_med_err * 2.5)
@@ -2052,18 +2074,18 @@ def align_selected_depths(
     return final_depths, final_masks, keep_sub_indices
 
 
-def _fallback_simple_trajectory(
+def fallback_simple_trajectory(
     frames: List[VideoFrame],
-    depths: List[np.ndarray],
-    masks: List[np.ndarray],
-) -> tuple[np.ndarray, List[CameraPose], List[np.ndarray]]:
+    depths: List[NDArray[Any]],
+    masks: List[NDArray[Any]],
+) -> tuple[NDArray[Any], List[CameraPose], List[NDArray[Any]]]:
     n = len(frames)
     h, w = depths[0].shape
     f = 0.92 * max(w, h)
     cx, cy = w * 0.5, h * 0.5
     k_mat = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
 
-    sift = cv2.SIFT_create(nfeatures=800)
+    sift = cv2.SIFT.create(nfeatures=800)
     bf = cv2.BFMatcher(cv2.NORM_L2)
     poses = [CameraPose(r_wc=np.eye(3, dtype=np.float64), t_wc=np.zeros(3, dtype=np.float64), valid=True)]
     aligned = [depths[0].copy()]
@@ -2071,18 +2093,18 @@ def _fallback_simple_trajectory(
     for i in range(1, n):
         g1 = cv2.cvtColor(frames[i - 1].rgb, cv2.COLOR_RGB2GRAY)
         g2 = cv2.cvtColor(frames[i].rgb, cv2.COLOR_RGB2GRAY)
-        kp1, des1 = sift.detectAndCompute(g1, None)
-        kp2, des2 = sift.detectAndCompute(g2, None)
+        kp1, des1 = sift.detectAndCompute(g1, np.empty(0, dtype=np.uint8))
+        kp2, des2 = sift.detectAndCompute(g2, np.empty(0, dtype=np.uint8))
         r_rel = np.eye(3, dtype=np.float64)
         t_rel = np.array([0.04, 0.0, 0.04], dtype=np.float64)
 
-        if des1 is not None and des2 is not None and len(kp1) >= 8 and len(kp2) >= 8:
+        if getattr(des1, "size", 0) > 0 and getattr(des2, "size", 0) > 0 and len(kp1) >= 8 and len(kp2) >= 8:
             good_m = [
                 p[0] for p in bf.knnMatch(des1, des2, k=2) if len(p) == 2 and p[0].distance < 0.75 * p[1].distance
             ]
             if len(good_m) >= 8:
-                uv1 = np.float32([kp1[m.queryIdx].pt for m in good_m])
-                uv2 = np.float32([kp2[m.trainIdx].pt for m in good_m])
+                uv1 = np.asarray([kp1[m.queryIdx].pt for m in good_m], dtype=np.float32)
+                uv2 = np.asarray([kp2[m.trainIdx].pt for m in good_m], dtype=np.float32)
                 u1, v1 = np.clip(uv1[:, 0].astype(int), 0, w - 1), np.clip(uv1[:, 1].astype(int), 0, h - 1)
                 u2, v2 = np.clip(uv2[:, 0].astype(int), 0, w - 1), np.clip(uv2[:, 1].astype(int), 0, h - 1)
                 valid_m = masks[i - 1][v1, u1] & masks[i][v2, u2]
@@ -2095,9 +2117,12 @@ def _fallback_simple_trajectory(
                     z1_v = z1[valid_pts]
                     p1 = np.stack([(uv1_v[:, 0] - cx) * z1_v / f, (uv1_v[:, 1] - cy) * z1_v / f, z1_v], axis=-1)
                     ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-                        p1.astype(np.float64), uv2_v.astype(np.float64), k_mat.astype(np.float64), None
+                        p1.astype(np.float64),
+                        uv2_v.astype(np.float64),
+                        k_mat.astype(np.float64),
+                        np.zeros((4, 1), dtype=np.float64),
                     )
-                    if ok and inliers is not None and len(inliers) >= 8:
+                    if ok and getattr(inliers, "size", 0) >= 8:
                         r_cp, _ = cv2.Rodrigues(rvec)
                         cand_r = r_cp.T
                         cand_t = -r_cp.T @ tvec.reshape(3)
@@ -2110,3 +2135,6 @@ def _fallback_simple_trajectory(
         aligned.append(depths[i].copy())
 
     return k_mat, poses, aligned
+
+
+_fallback_simple_trajectory = fallback_simple_trajectory

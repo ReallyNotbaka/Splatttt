@@ -1,0 +1,16 @@
+from typing import Any
+
+class Texture:
+    interpolate: bool
+    mipmap: bool
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class PolyData:
+    active_texture_coordinates: Any
+    points: Any
+    lines: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __setitem__(self, key: str, value: Any) -> None: ...
+
+def Line(*args: Any, **kwargs: Any) -> PolyData: ...
+def numpy_to_texture(*args: Any, **kwargs: Any) -> Texture: ...

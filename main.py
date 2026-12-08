@@ -3,10 +3,10 @@ from pathlib import Path
 import signal
 import sys
 import time
-from src.presets import DEFAULT_PRESET_NAME, PresetManager
+from src.presets import DEFAULT_PRESET_NAME, Preset, PresetManager
 
 
-def apply_cli_preset_overrides(preset, args):
+def apply_cli_preset_overrides(preset: Preset, args: argparse.Namespace) -> Preset:
     """Apply parsed CLI overrides to ``preset`` and return a sanitized copy."""
     if args.max_frames is not None:
         preset.max_frames = args.max_frames
@@ -178,16 +178,17 @@ def main():
                 sys.stdout.write("\n")
 
         res = pipe.run(video_path, config=cfg, progress_cb=_cli_progress)
-        if getattr(res, "splat_scene", None) is not None:
+        splat_scene = res.splat_scene
+        if splat_scene is not None:
             print(f"saved 3DGS splats -> {res.splat_ply_path}")
             if args.export_splat:
                 from src.gsplat_engine import export_splats_dot_splat
 
                 splat_path = export_splats_dot_splat(
-                    res.splat_scene, Path(preset.out_dir) / "scene_splats.splat"
+                    splat_scene, Path(preset.out_dir) / "scene_splats.splat"
                 )
                 print(f"saved .splat       -> {splat_path}")
-            res.splat_scene.release()
+            splat_scene.release()
             return
         out_dir = Path(preset.out_dir)
         if preset.export_ply:

@@ -1,5 +1,7 @@
+from typing import Any, List
 import numpy as np
-from src.pose_tracker import _compute_gravity_level_rotation, CameraPose
+from numpy.typing import NDArray
+from src.pose_tracker import _compute_gravity_level_rotation
 
 
 def test_gravity_leveling_walkthrough_guard():
@@ -21,7 +23,7 @@ def test_gravity_leveling_walkthrough_guard():
 
 def test_gravity_leveling_360_circle():
     # If camera spins 360 degrees around Y axis
-    r_wcs = []
+    r_wcs: List[NDArray[Any]] = []
     tilt_rad = np.radians(10.0)
     r_tilt = np.array([
         [1.0, 0.0, 0.0],

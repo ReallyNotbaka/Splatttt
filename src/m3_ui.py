@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import numpy as np
+from numpy.typing import NDArray
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
@@ -18,7 +19,6 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -393,10 +393,7 @@ def make_m3_icon(name: str, color_hex: str, size: int = 18) -> QIcon:
 
 
 def build_m3_stylesheet(pal: M3Palette) -> str:
-    prim_hover = _blend_hex(pal.primary, pal.on_primary, 0.10)
     tonal_hover = _blend_hex(pal.secondary_container, pal.on_secondary_container, 0.10)
-    surf_hover = _blend_hex(pal.surface_container_high, pal.on_surface, 0.08)
-    err_hover = _blend_hex(pal.error_container, pal.on_error_container, 0.12)
     return f"""
     QMainWindow, QWidget {{
         background-color: {pal.surface};
@@ -570,7 +567,7 @@ def build_m3_stylesheet(pal: M3Palette) -> str:
     """
 
 
-def _smooth_circular(arr: np.ndarray, sigma: float = 3.6) -> np.ndarray:
+def _smooth_circular(arr: NDArray[Any], sigma: float = 3.6) -> NDArray[Any]:
     radius = int(math.ceil(sigma * 3.0))
     x = np.arange(-radius, radius + 1, dtype=np.float64)
     k = np.exp(-0.5 * (x / sigma) ** 2)
@@ -579,7 +576,7 @@ def _smooth_circular(arr: np.ndarray, sigma: float = 3.6) -> np.ndarray:
     return np.convolve(padded, k, mode="valid")
 
 
-def _build_m3_expressive_shapes(n_pts: int = 128) -> List[np.ndarray]:
+def _build_m3_expressive_shapes(n_pts: int = 128) -> List[NDArray[Any]]:
     """
     Official Material 3 Expressive LoadingIndicator 7-shape sequence:
     SoftBurst -> Cookie9Sided -> Pentagon -> Pill -> Sunny -> Cookie4Sided -> Oval
@@ -588,7 +585,7 @@ def _build_m3_expressive_shapes(n_pts: int = 128) -> List[np.ndarray]:
     cos_t = np.cos(theta)
     sin_t = np.sin(theta)
 
-    def _from_r(r: np.ndarray) -> np.ndarray:
+    def _from_r(r: NDArray[Any]) -> NDArray[Any]:
         r_n = r / max(1e-6, float(np.max(r)))
         return np.stack([r_n * cos_t, r_n * sin_t], axis=-1).astype(np.float64)
 
@@ -707,25 +704,25 @@ class M3Button(QPushButton):
         if not self._timer.isActive():
             self._timer.start()
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: Any) -> None:
         if self.isEnabled():
             self._hover_target = 1.0
             self._ensure_anim()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: Any) -> None:
         self._hover_target = 0.0
         self._press_target = 0.0
         self._ensure_anim()
         super().leaveEvent(event)
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
             self._press_target = 1.0
             self._ensure_anim()
         super().mousePressEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def mouseReleaseEvent(self, event: Any) -> None:
         self._press_target = 0.0
         self._ensure_anim()
         super().mouseReleaseEvent(event)
@@ -749,7 +746,7 @@ class M3Button(QPushButton):
             self._timer.stop()
         self.update()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -848,17 +845,17 @@ class M3SwatchButton(QPushButton):
         self._pal = pal
         self.update()
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: Any) -> None:
         self._hovered = True
         self.update()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: Any) -> None:
         self._hovered = False
         self.update()
         super().leaveEvent(event)
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -913,7 +910,7 @@ class M3LoadingIndicator(QWidget):
         self._elapsed += 0.016
         self.update()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1009,7 +1006,7 @@ class M3WavyProgressBar(QWidget):
         self._phase = (self._phase + 0.42) % 24.0
         self.update()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1117,22 +1114,22 @@ class M3ExpressiveSlider(QWidget):
         frac = max(0.0, min(1.0, (x - pad) / span))
         return int(round(self._min + frac * (self._max - self._min)))
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
             self.setValue(self._val_from_x(event.position().x()))
             self.update()
 
-    def mouseMoveEvent(self, event):
+    def mouseMoveEvent(self, event: Any) -> None:
         if self._dragging:
             self.setValue(self._val_from_x(event.position().x()))
 
-    def mouseReleaseEvent(self, event):
+    def mouseReleaseEvent(self, event: Any) -> None:
         if self._dragging:
             self._dragging = False
             self.update()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1346,17 +1343,17 @@ class M3ComboBox(QComboBox):
         self._pal = pal
         self.update()
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: Any) -> None:
         self._hovered = True
         self.update()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: Any) -> None:
         self._hovered = False
         self.update()
         super().leaveEvent(event)
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1436,10 +1433,10 @@ class M3Switch(QCheckBox):
     def minimumSizeHint(self) -> QSize:
         return QSize(54, 26)
 
-    def hitButton(self, pos) -> bool:
+    def hitButton(self, pos: Any) -> bool:
         return self.rect().contains(pos)
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1557,34 +1554,34 @@ class _M3ConnectedItem(QPushButton):
     def minimumSizeHint(self) -> QSize:
         return QSize(28, 34)
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: Any) -> None:
         if self.isEnabled():
             self._hover_target = 1.0
             if not self._timer.isActive():
                 self._timer.start()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: Any) -> None:
         self._hover_target = 0.0
         self._press_target = 0.0
         if not self._timer.isActive():
             self._timer.start()
         super().leaveEvent(event)
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event: Any) -> None:
         if self.isEnabled() and event.button() == Qt.MouseButton.LeftButton:
             self._press_target = 1.0
             if not self._timer.isActive():
                 self._timer.start()
         super().mousePressEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def mouseReleaseEvent(self, event: Any) -> None:
         self._press_target = 0.0
         if not self._timer.isActive():
             self._timer.start()
         super().mouseReleaseEvent(event)
 
-    def changeEvent(self, event):
+    def changeEvent(self, event: Any) -> None:
         if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
             self._hover_target = 0.0
             self._press_target = 0.0
@@ -1613,7 +1610,7 @@ class _M3ConnectedItem(QPushButton):
             self._timer.stop()
         self.update()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1711,13 +1708,17 @@ class M3ConnectedGroup(QWidget):
 
         self._sync_buttons(animate=False)
 
+    @property
+    def buttons(self) -> List[_M3ConnectedItem]:
+        return self._buttons
+
     def currentIndex(self) -> int:
         return self._index
 
     def currentData(self):
         return self._data[self._index] if 0 <= self._index < len(self._data) else None
 
-    def findData(self, val) -> int:
+    def findData(self, val: Any) -> int:
         for i, d in enumerate(self._data):
             if d == val:
                 return i
@@ -1759,17 +1760,17 @@ class M3NavRailItem(QPushButton):
         self._pal = pal
         self.update()
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: Any) -> None:
         self._hovered = True
         self.update()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: Any) -> None:
         self._hovered = False
         self.update()
         super().leaveEvent(event)
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():
@@ -1829,17 +1830,17 @@ class M3VideoPreview(QWidget):
         self._drag_hover = active
         self.update()
 
-    def set_rgb_frame(self, rgb: np.ndarray):
+    def set_rgb_frame(self, rgb: NDArray[Any]):
         h, w = rgb.shape[:2]
         rgb_c = np.ascontiguousarray(rgb)
         self._qimage = QImage(rgb_c.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
         self.update()
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
 
-    def paintEvent(self, _event):
+    def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if not self.isEnabled():

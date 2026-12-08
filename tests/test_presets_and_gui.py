@@ -129,7 +129,6 @@ def test_native_gui_presets_themes_and_milestones(tmp_path: Path):
 def test_pipeline_device_switching_and_presets():
     import torch
     pipe = VideoTo3DPipeline()
-    initial_device = pipe.depth_engine.device
 
     # switch to cpu
     cfg_cpu = ReconstructionConfig(device="cpu")
@@ -179,20 +178,22 @@ def test_connected_component_orientation_and_worker():
 
 
 def test_trajectory_spike_filter():
+    from typing import List, Optional
     import numpy as np
     from src.pose_tracker import CameraPose, filter_trajectory_spikes
 
     # Case 1: Single-frame outlier spike at frame 5
     n = 10
-    raw_poses = [
+    raw_poses: List[Optional[CameraPose]] = [
         CameraPose(r_wc=np.eye(3), t_wc=np.array([0.0, 0.0, float(i) * 0.1]))
         for i in range(n)
     ]
+    assert raw_poses[5] is not None
     raw_poses[5].t_wc = np.array([2.0, 0.0, 0.5])
     clean_indices = list(range(n))
     anchor_valid_indices = [0, 9]
 
-    clean_res, _, a_spikes, pnp_spikes = filter_trajectory_spikes(
+    clean_res, _, _, pnp_spikes = filter_trajectory_spikes(
         raw_poses=raw_poses,
         clean_indices=clean_indices,
         anchor_valid_indices=anchor_valid_indices,
@@ -206,12 +207,14 @@ def test_trajectory_spike_filter():
 
     # Case 2: Multi-frame 4-frame drifted PnP burst (frames 4, 5, 6, 7) between anchors 0 and 15
     n2 = 16
-    raw_poses2 = [
+    raw_poses2: List[Optional[CameraPose]] = [
         CameraPose(r_wc=np.eye(3), t_wc=np.array([0.0, 0.0, float(i) * 0.1]))
         for i in range(n2)
     ]
     for k in (4, 5, 6, 7):
-        raw_poses2[k].t_wc = np.array([1.5, 0.0, float(k) * 0.1])
+        pk = raw_poses2[k]
+        assert pk is not None
+        pk.t_wc = np.array([1.5, 0.0, float(k) * 0.1])
     clean_indices2 = list(range(n2))
     anchor_valid_indices2 = [0, 15]
 

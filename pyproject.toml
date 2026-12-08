@@ -20,11 +20,13 @@ dependencies = [
     "xatlas>=0.0.11",
     "fast-simplification>=0.2.0",
     "av>=14.0.0",
+    "addict>=2.4.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.2.0",
+    "pyright>=1.1.400",
 ]
 
 [tool.pytest.ini_options]
@@ -43,3 +45,15 @@ explicit = true
 torch = [
     { index = "pytorch-cu124", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
+
+[tool.pyright]
+include = ["src", "main.py", "tests"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportPrivateUsage = false

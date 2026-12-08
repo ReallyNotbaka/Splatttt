@@ -4,26 +4,31 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
 
 # Populated after each extract_keyframes call: which Stage-1 decoder ran and its cost.
-LAST_STAGE1_TELEMETRY: dict = {}
+LAST_STAGE1_TELEMETRY: Dict[str, Any] = {}
 
 
-def _open_pyav_video(path: Path | str, use_hw: bool = True):
+def open_pyav_video(path: Path | str, use_hw: bool = True) -> Any:
     """Open a video with PyAV, preferring CUDA NVDEC over threaded CPU decode."""
     import av
+    import av.codec.hwaccel as _av_hwaccel
 
     if use_hw:
-        hwaccel = av.codec.hwaccel.HWAccel(device_type="cuda")
+        hwaccel = _av_hwaccel.HWAccel(device_type="cuda")
         return av.open(str(path), hwaccel=hwaccel)
 
     container = av.open(str(path))
     container.streams.video[0].thread_type = "AUTO"
     return container
+
+
+_open_pyav_video = open_pyav_video
 
 
 _ROTATION_CODES = (
@@ -34,17 +39,20 @@ _ROTATION_CODES = (
 )
 
 
-def _apply_rot(bgr: np.ndarray, rot_code: Optional[int]) -> np.ndarray:
+def apply_rotation(bgr: NDArray[Any], rot_code: Optional[int]) -> NDArray[Any]:
     """Apply an OpenCV rotation constant to a BGR frame (no-op when ``None``)."""
     if rot_code is None:
         return bgr
     return cv2.rotate(bgr, rot_code)
 
 
-def _detect_pyav_rotation_code(
+_apply_rot = apply_rotation
+
+
+def detect_pyav_rotation_code(
     path: Path | str,
-    stream,
-    sample_bgr: np.ndarray,
+    stream: Any,
+    sample_bgr: NDArray[Any],
 ) -> Optional[int]:
     """Return the ``cv2.ROTATE_*`` code that matches OpenCV's upright frame 0.
 
@@ -54,11 +62,12 @@ def _detect_pyav_rotation_code(
     candidate rotation with the lowest L1 difference.  Returns ``None`` when no
     rotation is needed.
     """
-    if sample_bgr is None or sample_bgr.ndim != 3:
+    if sample_bgr.ndim != 3:
         return None
     sh, sw = sample_bgr.shape[:2]
 
-    meta = getattr(stream, "metadata", None) or {}
+    meta_raw: Any = getattr(stream, "metadata", None)
+    meta: Dict[str, Any] = cast(Dict[str, Any], meta_raw) if isinstance(meta_raw, dict) else {}
     has_meta_rot = False
     try:
         if meta.get("rotate") not in (None, "", "0"):
@@ -66,22 +75,32 @@ def _detect_pyav_rotation_code(
     except Exception:
         pass
     try:
-        for sd in getattr(stream, "side_data", None) or []:
-            if isinstance(sd, dict) and (
-                sd.get("rotation") not in (None, 0)
-                or sd.get("displaymatrix") not in (None, "")
-            ):
-                has_meta_rot = True
-                break
+        side_data_raw: Any = getattr(stream, "side_data", None) or []
+        for sd in side_data_raw:
+            if isinstance(sd, dict):
+                sd_dict = cast(Dict[str, Any], sd)
+                if (
+                    sd_dict.get("rotation") not in (None, 0)
+                    or sd_dict.get("displaymatrix") not in (None, "")
+                ):
+                    has_meta_rot = True
+                    break
     except Exception:
         pass
 
     cap = cv2.VideoCapture(str(path))
+    ok = False
+    probe = None
     try:
+        # check dimensions from container header before decoding a full 4k frame
+        ow_prop = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        oh_prop = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if not has_meta_rot and ow_prop > 0 and oh_prop > 0 and (sw, sh) != (oh_prop, ow_prop):
+            return None
         ok, probe = cap.read()
     finally:
         cap.release()
-    if not ok or probe is None:
+    if not ok or getattr(probe, "size", 0) == 0:
         # Metadata alone cannot distinguish 90 vs 270; use a safe default.
         if has_meta_rot:
             try:
@@ -116,7 +135,10 @@ def _detect_pyav_rotation_code(
     return best_code
 
 
-def _pyav_decode_targets(
+_detect_pyav_rotation_code = detect_pyav_rotation_code
+
+
+def pyav_decode_targets(
     path: Path | str,
     target_frames: List[int],
     out_w: int,
@@ -125,7 +147,7 @@ def _pyav_decode_targets(
     progress_cb: Optional[Callable[[float, str], None]],
     cancel_cb: Optional[Callable[[], bool]],
     use_hw: bool,
-) -> Optional[List[tuple[int, float, np.ndarray, np.ndarray, float]]]:
+) -> Optional[List[tuple[int, float, NDArray[Any], NDArray[Any], float]]]:
     """One PyAV pass over `target_frames`; returns None if anything fails."""
     container = _open_pyav_video(path, use_hw=use_hw)
     try:
@@ -140,7 +162,7 @@ def _pyav_decode_targets(
             if len(target_frames) > 1
             else (1.0 / fps)
         )
-        candidates: List[tuple[int, float, np.ndarray, np.ndarray, float]] = []
+        candidates: List[tuple[int, float, NDArray[Any], NDArray[Any], float]] = []
         frame_iter = None
         last_sec: Optional[float] = None
         est_gop_sec: float = 0.0
@@ -168,20 +190,23 @@ def _pyav_decode_targets(
 
             frame = None
             first_seek_t: Optional[float] = None
+            assert frame_iter is not None
             for fr in frame_iter:
-                if fr.time is None:
+                fr_t: Any = fr.time
+                if fr_t is None:
                     continue
+                ft = float(fr_t)
                 if need_seek and first_seek_t is None:
-                    first_seek_t = float(fr.time)
+                    first_seek_t = ft
                     est_gop_sec = min(12.0, max(est_gop_sec, target_sec - first_seek_t))
-                if last_sec is not None and fr.time <= last_sec + (0.25 / fps):
+                if last_sec is not None and ft <= last_sec + (0.25 / fps):
                     continue
                 frame = fr
                 # A fresh keyframe seek lands on (or just before) an I-frame.
                 # Accept it immediately when it is within one sampling step.
-                if need_seek and abs(fr.time - target_sec) <= stride_sec * 0.65:
+                if need_seek and abs(ft - target_sec) <= stride_sec * 0.65:
                     break
-                if fr.time >= target_sec - (0.35 / fps):
+                if ft >= target_sec - (0.35 / fps):
                     break
             if frame is None:
                 continue
@@ -203,7 +228,8 @@ def _pyav_decode_targets(
                 bgr = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
-            actual_ts = float(frame.time) if frame.time is not None else target_sec
+            frame_t: Any = frame.time
+            actual_ts = float(frame_t) if frame_t is not None else target_sec
             actual_rel = max(0.0, actual_ts - stream_start)
             actual_idx = max(0, int(round(actual_rel * fps)))
 
@@ -239,16 +265,19 @@ def _pyav_decode_targets(
             pass
 
 
+_pyav_decode_targets = pyav_decode_targets
+
+
 @dataclass
 class VideoFrame:
     index: int
     timestamp: float
-    rgb: np.ndarray
+    rgb: NDArray[np.uint8]
     sharpness: float
-    highres_rgb: Optional[np.ndarray] = None
-    highres_memmap_ref: Optional[tuple] = None
+    highres_rgb: Optional[NDArray[np.uint8]] = None
+    highres_memmap_ref: Optional[tuple[Any, int]] = None
 
-    def get_highres_rgb(self) -> Optional[np.ndarray]:
+    def get_highres_rgb(self) -> Optional[NDArray[np.uint8]]:
         if self.highres_rgb is not None:
             return self.highres_rgb
         if self.highres_memmap_ref is not None:
@@ -267,11 +296,11 @@ class VideoData:
     frames: List[VideoFrame]
 
 
-def _score_sharpness(gray: np.ndarray) -> float:
+def _score_sharpness(gray: NDArray[Any]) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _motion_score(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
+def _motion_score(prev_gray: NDArray[Any], curr_gray: NDArray[Any]) -> float:
     # shrink down so flow doesn't take forever on long videos
     h, w = prev_gray.shape
     scale = 160.0 / max(h, w)
@@ -283,9 +312,18 @@ def _motion_score(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
         p_small, c_small = prev_gray, curr_gray
 
     flow = cv2.calcOpticalFlowFarneback(
-        p_small, c_small, None, 0.5, 2, 13, 2, 5, 1.1, 0
+        p_small,
+        c_small,
+        np.zeros((p_small.shape[0], p_small.shape[1], 2), dtype=np.float32),
+        0.5,
+        2,
+        13,
+        2,
+        5,
+        1.1,
+        0,
     )
-    mag = np.linalg.norm(flow, axis=-1)
+    mag: NDArray[np.float32] = np.linalg.norm(flow, axis=-1).astype(np.float32)
     return float(np.median(mag))
 
 
@@ -344,13 +382,108 @@ def _probe_nvdec_keyframe_alignment(
                 pass
 
 
-def _iter_grid_nvdec(
+def _iter_keyframes_nvdec(
+    path: Path | str,
+    start_frame: int,
+    end_frame: int,
+    fps: float,
+    max_candidates: int,
+    stats: Dict[str, Any],
+    cancel_cb: Optional[Callable[[], bool]] = None,
+) -> Any:
+    """Stream only I-frames via NVDEC skip_frame=NONKEY so long videos dont decode all P/B frames."""
+    container = None
+    try:
+        try:
+            container = _open_pyav_video(path, use_hw=True)
+            stream = container.streams.video[0]
+            codec_fmt = stream.codec_context.format
+            if codec_fmt is None or "cuda" not in codec_fmt.name:
+                return
+            stream.codec_context.skip_frame = "NONKEY"
+        except Exception:
+            return
+
+        tb = float(stream.time_base) if stream.time_base else (1.0 / fps)
+        stream_start = (
+            float(stream.start_time * tb) if stream.start_time is not None else 0.0
+        )
+        start_sec = stream_start + (start_frame / fps)
+        end_sec = stream_start + (end_frame / fps)
+        win_sec = max(0.1, end_sec - start_sec)
+        # pace converted frames to ~max_candidates so we skip bgr conversion on dense GOPs
+        min_step_sec = win_sec / float(max(1, int(max_candidates * 1.15)))
+
+        if start_frame > 0:
+            container.seek(
+                int(round(start_sec / tb)), stream=stream, backward=True, any_frame=False
+            )
+            stats["seeks"] += 1
+
+        rot_code: Optional[int] = None
+        rot_checked = False
+        last_kept_ts: Optional[float] = None
+        last_kept_idx = -1
+
+        for fr in container.decode(stream):
+            if cancel_cb and cancel_cb():
+                raise RuntimeError("build cancelled by user")
+            fr_t: Any = fr.time
+            if fr_t is None:
+                continue
+            actual_ts = float(fr_t)
+            if actual_ts < start_sec - (0.35 / fps):
+                continue
+            if actual_ts >= end_sec - (0.35 / fps):
+                break
+            if last_kept_ts is not None and (actual_ts - last_kept_ts) < min_step_sec:
+                continue
+
+            t0 = time.perf_counter()
+            try:
+                bgr = fr.to_ndarray(format="bgr24")
+            except Exception:
+                return
+            bgr = np.ascontiguousarray(bgr, dtype=np.uint8)
+            if not rot_checked:
+                try:
+                    rot_code = _detect_pyav_rotation_code(path, stream, bgr)
+                except Exception:
+                    rot_code = None
+                rot_checked = True
+            bgr = _apply_rot(bgr, rot_code)
+            stats["decode_s"] += time.perf_counter() - t0
+            stats["decoded_frames"] += 1
+
+            actual_rel = max(0.0, actual_ts - stream_start)
+            f_idx = max(start_frame, int(round(actual_rel * fps)))
+            if f_idx <= last_kept_idx:
+                f_idx = last_kept_idx + 1
+            if f_idx >= end_frame:
+                break
+            last_kept_ts = actual_ts
+            last_kept_idx = f_idx
+            pts_map = stats.get("pts_sec")
+            if isinstance(pts_map, dict):
+                pts_map[f_idx] = actual_rel
+            yield f_idx, bgr
+
+        stats["completed"] = True
+    finally:
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+
+def iter_grid_nvdec(
     path: Path | str,
     target_frames: List[int],
     fps: float,
-    stats: dict,
+    stats: Dict[str, Any],
     cancel_cb: Optional[Callable[[], bool]] = None,
-):
+) -> Any:
     """Yield (index, full-res BGR) for exact target frames via CUDA NVDEC.
 
     Uses keyframe-only decode (``skip_frame="NONKEY"``) when a quick packet probe
@@ -386,18 +519,19 @@ def _iter_grid_nvdec(
             yield item
 
 
+_iter_grid_nvdec = iter_grid_nvdec
+
+
 def _iter_grid_nvdec_pass(
     path: Path | str,
     target_frames: List[int],
     fps: float,
-    stats: dict,
+    stats: Dict[str, Any],
     cancel_cb: Optional[Callable[[], bool]] = None,
     *,
     use_nonkey: bool = False,
-):
+) -> Any:
     """Single NVDEC decode pass over ``target_frames``."""
-    import av
-
     container = None
     try:
         try:
@@ -446,10 +580,12 @@ def _iter_grid_nvdec_pass(
 
             got = None
             sampled_gop = False
+            assert frame_iter is not None
             for fr in frame_iter:
-                if fr.time is None:
+                fr_t: Any = fr.time
+                if fr_t is None:
                     continue
-                ft = float(fr.time)
+                ft = float(fr_t)
                 if need_seek and not sampled_gop:
                     gop_samples.append(max(0.0, target_sec - ft))
                     gop_samples = gop_samples[-5:]
@@ -487,7 +623,8 @@ def _iter_grid_nvdec_pass(
             stats["decode_s"] += time.perf_counter() - t0
             stats["decoded_frames"] += 1
 
-            actual_ts = float(got.time) if got.time is not None else target_sec
+            got_t: Any = got.time
+            actual_ts = float(got_t) if got_t is not None else target_sec
             last_sec = actual_ts
             pts_map = stats.get("pts_sec")
             if isinstance(pts_map, dict):
@@ -560,11 +697,11 @@ def extract_keyframes(
     else:
         want_highres = False
     cap.release()
-    candidates: List[tuple[int, float, np.ndarray, np.ndarray, float, Optional[np.ndarray]]] = []
+    candidates: List[tuple[int, float, NDArray[Any], NDArray[Any], float, Optional[NDArray[Any]]]] = []
 
-    def _build_candidate(idx: int, bgr_img: np.ndarray, ts_override: Optional[float] = None):
+    def _build_candidate(idx: int, bgr_img: NDArray[Any], ts_override: Optional[float] = None):
         h, w = bgr_img.shape[:2]
-        hr_rgb: Optional[np.ndarray] = None
+        hr_rgb: Optional[NDArray[Any]] = None
         if want_highres:
             hr_scale = min(1.0, float(highres_max_dim) / float(max(h, w)))
             hr_w = max(2, int(round(w * hr_scale)))
@@ -602,7 +739,7 @@ def extract_keyframes(
 
         return (idx, ts, rgb, gray_thumb, sharp, hr_rgb)
 
-    def _process_frame(idx: int, bgr_img: np.ndarray, ts_override: Optional[float] = None):
+    def _process_frame(idx: int, bgr_img: NDArray[Any], ts_override: Optional[float] = None):
         nonlocal scan_stride, candidates
         candidates.append(_build_candidate(idx, bgr_img, ts_override=ts_override))
         if (not has_known_window) and len(candidates) >= max_candidates * 2:
@@ -610,6 +747,7 @@ def extract_keyframes(
             scan_stride *= 2
 
     nvdec_ok = False
+    frame_idx = start_frame
     LAST_STAGE1_TELEMETRY.clear()
     LAST_STAGE1_TELEMETRY.update(
         {"backend": "OpenCV", "seeks": 0, "decoded_frames": 0, "decode_s": 0.0}
@@ -621,22 +759,37 @@ def extract_keyframes(
     if has_known_window and scan_stride >= 1 and max(orig_w, orig_h) >= 480:
         nvdec_targets = list(range(start_frame, end_frame, scan_stride))
         n_before = len(candidates)
-        nv_stats = {
+        nv_pts_sec: Dict[int, float] = {}
+        nv_stats: Dict[str, Any] = {
             "backend": "NVDEC",
             "seeks": 0,
             "decoded_frames": 0,
             "decode_s": 0.0,
             "completed": False,
             "eof_reached": False,
-            "pts_sec": {},
+            "pts_sec": nv_pts_sec,
         }
         try:
-            pending = deque()
+            pending: deque[Any] = deque()
             with ThreadPoolExecutor(max_workers=1) as proc_pool:
-                for nv_i, (f_idx, bgr) in enumerate(
-                    _iter_grid_nvdec(path, nvdec_targets, fps, nv_stats, cancel_cb)
-                ):
-                    ts_pts = nv_stats["pts_sec"].get(f_idx)
+                use_fast_kf = scan_stride >= 4 and len(nvdec_targets) >= 16
+                stream_iter = (
+                    _iter_keyframes_nvdec(
+                        path,
+                        start_frame,
+                        end_frame,
+                        fps,
+                        len(nvdec_targets),
+                        nv_stats,
+                        cancel_cb,
+                    )
+                    if use_fast_kf
+                    else _iter_grid_nvdec(path, nvdec_targets, fps, nv_stats, cancel_cb)
+                )
+                for nv_i, (f_idx, bgr) in enumerate(stream_iter):
+                    if getattr(bgr, "size", 0) == 0:
+                        continue
+                    ts_pts = nv_pts_sec.get(f_idx)
                     pending.append(proc_pool.submit(_build_candidate, f_idx, bgr, ts_pts))
                     if len(pending) >= 3:
                         candidates.append(pending.popleft().result())
@@ -649,6 +802,34 @@ def extract_keyframes(
                 while pending:
                     candidates.append(pending.popleft().result())
             n_decoded = len(candidates) - n_before
+            # if keyframe-only scan was too sparse (huge GOPs), fall back cleanly to uniform grid
+            min_kf_ok = max(max_frames, int(0.65 * len(nvdec_targets))) if use_fast_kf else max(2, int(0.95 * len(nvdec_targets)))
+            if use_fast_kf and (not nv_stats["completed"] or n_decoded < min_kf_ok):
+                del candidates[n_before:]
+                nv_stats["completed"] = False
+                nv_stats["seeks"] = 0
+                nv_stats["decoded_frames"] = 0
+                nv_stats["decode_s"] = 0.0
+                nv_pts_sec.clear()
+                with ThreadPoolExecutor(max_workers=1) as proc_pool:
+                    for nv_i, (f_idx, bgr) in enumerate(
+                        _iter_grid_nvdec(path, nvdec_targets, fps, nv_stats, cancel_cb)
+                    ):
+                        if getattr(bgr, "size", 0) == 0:
+                            continue
+                        ts_pts = nv_pts_sec.get(f_idx)
+                        pending.append(proc_pool.submit(_build_candidate, f_idx, bgr, ts_pts))
+                        if len(pending) >= 3:
+                            candidates.append(pending.popleft().result())
+                        if progress_cb and nv_i % 8 == 0:
+                            frac = min(0.99, (nv_i + 1) / max(1, len(nvdec_targets)))
+                            progress_cb(
+                                frac * 0.25,
+                                f"decoding NVDEC... ({nv_i + 1}/{len(nvdec_targets)})",
+                            )
+                    while pending:
+                        candidates.append(pending.popleft().result())
+                n_decoded = len(candidates) - n_before
             nvdec_ok = nv_stats["completed"] or (
                 bool(nv_stats.get("eof_reached", False))
                 and n_decoded >= max(2, int(0.95 * len(nvdec_targets)))
@@ -678,13 +859,13 @@ def extract_keyframes(
             raise RuntimeError(f"opencv failed to open {path}")
         if scan_stride >= 180 and has_known_window:
             target_frames = list(range(start_frame, end_frame, scan_stride))
-            for step_i, f_target in enumerate(target_frames):
+            for f_target in target_frames:
                 if cancel_cb and cancel_cb():
                     cap.release()
                     raise RuntimeError("build cancelled by user")
                 cap.set(cv2.CAP_PROP_POS_FRAMES, f_target)
                 ok, bgr = cap.read()
-                if not ok or bgr is None:
+                if not ok or getattr(bgr, "size", 0) == 0:
                     break
                 _process_frame(f_target, bgr)
                 if progress_cb and len(candidates) % 8 == 0:
@@ -712,7 +893,7 @@ def extract_keyframes(
                     continue
 
                 ok, bgr = cap.read()
-                if not ok or bgr is None:
+                if not ok or getattr(bgr, "size", 0) == 0:
                     break
 
                 _process_frame(frame_idx, bgr)
@@ -760,36 +941,37 @@ def extract_keyframes(
         )
 
     # space keyframes evenly along cumulative camera motion arc-length so pans keep high overlap
-    step_motions = [0.0]
+    step_motions: List[float] = [0.0]
     if cancel_cb and cancel_cb():
         raise RuntimeError("build cancelled by user")
     if len(candidates) > 1:
-        pairs = [
+        pairs: List[tuple[NDArray[Any], NDArray[Any]]] = [
             (candidates[k - 1][3], candidates[k][3])
             for k in range(1, len(candidates))
         ]
         with ThreadPoolExecutor(
             max_workers=min(8, os.cpu_count() or 4)
         ) as motion_pool:
-            mots = list(motion_pool.map(lambda pp: _motion_score(pp[0], pp[1]), pairs))
+            mots = list(motion_pool.map(_motion_score, [p[0] for p in pairs], [p[1] for p in pairs]))
         # blend actual optical flow with a tiny time floor so static clips still progress
         step_motions.extend(float(np.clip(mot, 0.15, 18.0)) + 0.25 for mot in mots)
 
-    cum_mot = np.cumsum(step_motions)
-    target_arcs = np.linspace(0.0, cum_mot[-1], max_frames)
+    cum_mot = np.cumsum(np.asarray(step_motions, dtype=np.float64))
+    target_arcs = np.linspace(0.0, float(cum_mot[-1]), max_frames)
 
     chosen_indices: List[int] = []
     used: set[int] = set()
     n_cand = len(candidates)
     blur_floor = 0.38 * med_sharp
 
-    for t_idx, target in enumerate(target_arcs):
+    for t_idx, target_f in enumerate(target_arcs):
+        target = float(target_f)
         if cancel_cb and cancel_cb():
             raise RuntimeError("build cancelled by user")
         center_i = int(np.argmin(np.abs(cum_mot - target)))
         best_i = center_i
         best_sharp = -1.0
-        arc_step = cum_mot[-1] / max_frames
+        arc_step = float(cum_mot[-1]) / max_frames
         for offset in (0, -1, 1, -2, 2):
             cand_i = center_i + offset
             if 0 <= cand_i < n_cand and cand_i not in used:
@@ -847,13 +1029,13 @@ def extract_keyframes(
     )
 
 
-def _make_unique_texture(rng: np.random.Generator, size: int, base_rgb: list[int]) -> np.ndarray:
+def _make_unique_texture(rng: Any, size: int, base_rgb: list[int]) -> NDArray[Any]:
     """Generate a non-repeating procedural RGB texture with multi-scale noise and geometric shapes."""
     tex = np.broadcast_to(np.asarray(base_rgb, dtype=np.float32), (size, size, 3)).copy()
     for scale in (16, 32, 64, 128):
-        g = rng.normal(0.0, 22.0, size=(scale, scale, 3)).astype(np.float32)
+        g: NDArray[Any] = rng.normal(0.0, 22.0, size=(scale, scale, 3)).astype(np.float32)
         tex += cv2.resize(g, (size, size), interpolation=cv2.INTER_LINEAR)
-    tex_u8 = np.clip(tex, 15, 240).astype(np.uint8)
+    tex_u8: NDArray[Any] = np.clip(tex, 15, 240).astype(np.uint8)
     for _ in range(45):
         col = tuple(int(c) for c in rng.integers(30, 240, size=3))
         edge_col = (255 - col[0], 255 - col[1], 255 - col[2])
@@ -888,7 +1070,12 @@ def generate_demo_video(
     rng = np.random.default_rng(42)
     tex_sz = 384
 
-    def _quad(p0, u_vec, v_vec, base_rgb):
+    def _quad(
+        p0: list[float],
+        u_vec: list[float],
+        v_vec: list[float],
+        base_rgb: list[int],
+    ) -> tuple[NDArray[Any], NDArray[Any]]:
         p0a = np.asarray(p0, dtype=np.float32)
         ua = np.asarray(u_vec, dtype=np.float32)
         va = np.asarray(v_vec, dtype=np.float32)
@@ -909,7 +1096,7 @@ def generate_demo_video(
     src_pts = np.array([[0, 0], [tex_sz - 1, 0], [tex_sz - 1, tex_sz - 1], [0, tex_sz - 1]], dtype=np.float32)
     src_mask = np.full((tex_sz, tex_sz), 255, dtype=np.uint8)
 
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    fourcc = cv2.VideoWriter.fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out), fourcc, float(fps), (width, height))
     if not writer.isOpened():
         raise RuntimeError(f"failed to open VideoWriter for {out}")
@@ -944,8 +1131,8 @@ def generate_demo_video(
         frame[:, :, 2] = grad + 20
 
         # Sort quads back-to-front by mean camera-space depth
-        quad_depths = []
-        for qi, (corners, tex) in enumerate(quads):
+        quad_depths: List[tuple[float, NDArray[Any], NDArray[Any]]] = []
+        for corners, tex in quads:
             rel = (corners - cam_pos[None, :]) @ r_wc.T
             if np.all(rel[:, 2] > 0.4):
                 quad_depths.append((float(rel[:, 2].mean()), rel, tex))

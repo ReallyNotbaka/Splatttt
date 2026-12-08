@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
 
 _logger = logging.getLogger(__name__)
 
@@ -15,6 +15,7 @@ os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough")
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import pyvista as pv
 from pyvistaqt import QtInteractor
 
@@ -56,9 +57,7 @@ from PySide6.QtWidgets import (
 
 if TYPE_CHECKING:
     from src.pipeline import (
-        ReconstructionConfig,
         ReconstructionResult,
-        VideoTo3DPipeline,
     )
 from src.presets import DEFAULT_PRESET_NAME, Preset, PresetManager
 
@@ -85,13 +84,13 @@ from src.m3_ui import (
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 SCENE_EXTS = {".ply", ".glb", ".gltf", ".obj", ".npz"}
 
-_GPU_INFO_CACHE: Optional[tuple[str, str]] = None
+_gpu_info_cache: Optional[tuple[str, str]] = None
 
 
 def _detect_gpu_info() -> tuple[str, str]:
-    global _GPU_INFO_CACHE
-    if _GPU_INFO_CACHE is not None:
-        return _GPU_INFO_CACHE
+    global _gpu_info_cache
+    if _gpu_info_cache is not None:
+        return _gpu_info_cache
 
     if "torch" in sys.modules:
         torch_mod = sys.modules["torch"]
@@ -101,8 +100,8 @@ def _detect_gpu_info() -> tuple[str, str]:
                 short_gpu = (
                     full_gpu.replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "").strip()
                 )
-                _GPU_INFO_CACHE = (short_gpu, full_gpu)
-                return _GPU_INFO_CACHE
+                _gpu_info_cache = (short_gpu, full_gpu)
+                return _gpu_info_cache
         except Exception:
             pass
 
@@ -122,13 +121,13 @@ def _detect_gpu_info() -> tuple[str, str]:
                 short_gpu = (
                     full_gpu.replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "").strip()
                 )
-                _GPU_INFO_CACHE = (short_gpu, full_gpu)
-                return _GPU_INFO_CACHE
+                _gpu_info_cache = (short_gpu, full_gpu)
+                return _gpu_info_cache
     except Exception:
         pass
 
-    _GPU_INFO_CACHE = ("CPU Mode", "CPU Mode (No CUDA GPU detected)")
-    return _GPU_INFO_CACHE
+    _gpu_info_cache = ("CPU Mode", "CPU Mode (No CUDA GPU detected)")
+    return _gpu_info_cache
 
 
 def configure_hidpi():
@@ -154,8 +153,9 @@ def configure_hidpi():
 
 def _wrap_scroll(content_widget: QWidget) -> QScrollArea:
     """Wrap a vertical page widget in a borderless, smooth-scrolling container."""
-    if content_widget.layout() is not None:
-        content_widget.layout().setContentsMargins(0, 0, 12, 8)
+    lay = content_widget.layout()
+    if lay is not None:
+        lay.setContentsMargins(0, 0, 12, 8)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -189,7 +189,7 @@ class SplatOrbitCamera:
         self._floor_margin: float = 0.05
         self._scene_extent: float = 1.0
 
-    def get_c2w(self) -> np.ndarray:
+    def get_c2w(self) -> NDArray[Any]:
         cp = float(np.cos(self.pitch))
         sp = float(np.sin(self.pitch))
         cy = float(np.cos(self.yaw))
@@ -224,7 +224,7 @@ class SplatOrbitCamera:
         c2w[:3, 3] = eye
         return c2w
 
-    def get_intrinsics(self, width: int, height: int) -> np.ndarray:
+    def get_intrinsics(self, width: int, height: int) -> NDArray[Any]:
         w = max(1, int(width))
         h = max(1, int(height))
         fy = 0.5 * float(h) / max(1e-4, float(np.tan(np.deg2rad(self.fov_deg) * 0.5)))
@@ -233,7 +233,7 @@ class SplatOrbitCamera:
             dtype=np.float32,
         )
 
-    def _set_eye_target(self, eye: np.ndarray, target: np.ndarray) -> None:
+    def set_eye_target(self, eye: NDArray[Any], target: NDArray[Any]) -> None:
         self.target = np.asarray(target, dtype=np.float32).copy()
         offset = np.asarray(eye, dtype=np.float32) - self.target
         dist = float(np.linalg.norm(offset))
@@ -250,13 +250,13 @@ class SplatOrbitCamera:
         eye = np.asarray(pose.t_wc, dtype=np.float32)
         fwd = np.asarray(pose.r_wc, dtype=np.float32) @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
         target = eye + fwd * float(look_dist)
-        self._set_eye_target(eye, target)
+        self.set_eye_target(eye, target)
 
     def set_overview(
         self,
-        means_xyz: Optional[np.ndarray],
+        means_xyz: Optional[NDArray[Any]],
         poses: Sequence[Any],
-        intrinsics: Optional[np.ndarray] = None,
+        intrinsics: Optional[NDArray[Any]] = None,
         frame_size: Optional[tuple[int, int]] = None,
     ) -> None:
         if intrinsics is not None and frame_size is not None and frame_size[1] > 0:
@@ -274,16 +274,16 @@ class SplatOrbitCamera:
             if len(valid_poses) > 0
             else np.zeros((0, 3), dtype=np.float32)
         )
-        cam_center = (
+        cam_center: NDArray[Any] = (
             np.median(cam_centers, axis=0)
             if len(cam_centers) > 0
             else np.zeros(3, dtype=np.float32)
         )
-        cam_rad_med = (
-            max(0.25, float(np.median(np.linalg.norm(cam_centers - cam_center[None, :], axis=1))))
-            if len(cam_centers) > 0
-            else 1.0
-        )
+        if len(cam_centers) > 0:
+            cam_norms: NDArray[Any] = np.linalg.norm(cam_centers - cam_center[None, :], axis=1)
+            cam_rad_med = max(0.25, float(np.median(cam_norms)))
+        else:
+            cam_rad_med = 1.0
 
         ang_cov = 0.0
         if len(cam_centers) >= 8:
@@ -377,9 +377,9 @@ class SplatOrbitCamera:
                 - horiz_fwd * (radius * 1.45)
                 + np.array([0.0, -radius * 0.60, 0.0], dtype=np.float32)
             )
-        self._set_eye_target(overview_pos, center)
+        self.set_eye_target(overview_pos, center)
 
-    def _clamp_above_floor(self, adjust_target: bool = False) -> None:
+    def clamp_above_floor(self, adjust_target: bool = False) -> None:
         if self._floor_y is None:
             return
         max_eye_y = float(self._floor_y - self._floor_margin)
@@ -404,7 +404,7 @@ class SplatOrbitCamera:
     def orbit(self, dx_px: float, dy_px: float) -> None:
         self.yaw += float(dx_px) * 0.006
         self.pitch = float(np.clip(self.pitch + float(dy_px) * 0.006, -1.48, 1.48))
-        self._clamp_above_floor(adjust_target=False)
+        self.clamp_above_floor(adjust_target=False)
 
     def pan(self, dx_px: float, dy_px: float) -> None:
         c2w = self.get_c2w()
@@ -412,11 +412,11 @@ class SplatOrbitCamera:
         down = c2w[:3, 1]
         scale = max(0.05, float(self.distance)) * 0.0018
         self.target = self.target - right * (float(dx_px) * scale) - down * (float(dy_px) * scale)
-        self._clamp_above_floor(adjust_target=True)
+        self.clamp_above_floor(adjust_target=True)
 
     def zoom(self, delta_steps: float) -> None:
         self.distance = max(0.08, float(self.distance) * (0.88 ** float(delta_steps)))
-        self._clamp_above_floor(adjust_target=False)
+        self.clamp_above_floor(adjust_target=False)
 
     def fly(self, fwd_amt: float, right_amt: float, up_amt: float, speed_mult: float = 1.0) -> None:
         c2w = self.get_c2w()
@@ -429,7 +429,7 @@ class SplatOrbitCamera:
             + _COLMAP_WORLD_UP * (float(up_amt) * step_scale)
         )
         self.target = self.target + delta
-        self._clamp_above_floor(adjust_target=True)
+        self.clamp_above_floor(adjust_target=True)
 
 
 class SplatViewportWidget(QWidget):
@@ -442,7 +442,7 @@ class SplatViewportWidget(QWidget):
         self.camera = SplatOrbitCamera()
         self._splat_scene: Optional[Any] = None
         self._qimage: Optional[QImage] = None
-        self._img_buf: Optional[np.ndarray] = None
+        self._img_buf: Optional[NDArray[Any]] = None
         self._last_render_ms: float = 0.0
         self._interactive_scale: float = 0.52
         self._preview_hud: Optional[str] = None
@@ -473,7 +473,7 @@ class SplatViewportWidget(QWidget):
             self._preview_hud = hud_text
             self.update()
 
-    def set_preview_image(self, rgb: np.ndarray, hud_text: str = "Live 3DGS preview...") -> None:
+    def set_preview_image(self, rgb: NDArray[Any], hud_text: str = "Live 3DGS preview...") -> None:
         """Display a progressive RGB uint8 frame inside the 3DGS viewport while training runs."""
         h, w = rgb.shape[:2]
         rgba = np.empty((h, w, 4), dtype=np.uint8)
@@ -494,7 +494,7 @@ class SplatViewportWidget(QWidget):
         self,
         splat_scene: Any,
         poses: Sequence[Any],
-        intrinsics: Optional[np.ndarray] = None,
+        intrinsics: Optional[NDArray[Any]] = None,
         frame_size: Optional[tuple[int, int]] = None,
     ) -> None:
         self._preview_hud = None
@@ -565,7 +565,7 @@ class SplatViewportWidget(QWidget):
         except Exception as exc:
             _logger.warning("SplatViewportWidget render failed: %s", exc)
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, _event: Any) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), self._outer_bg_color)
@@ -625,12 +625,12 @@ class SplatViewportWidget(QWidget):
         self.camera.fly(fwd, right, up, speed_mult=mult)
         self.render_interactive()
 
-    def focusOutEvent(self, event) -> None:
+    def focusOutEvent(self, event: Any) -> None:
         self._pressed_keys.clear()
         self._key_fly_timer.stop()
         super().focusOutEvent(event)
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         if self._splat_scene is not None:
             self._debounce_timer.start()
@@ -757,18 +757,25 @@ class ReconstructWorker(QThread):
             if self.config is not None and self.export_options:
                 self.config.out_dir = str(self.export_options[0])
 
+            def _emit_prog(frac: float, msg: str) -> None:
+                self.progress.emit(frac, msg)
+
+            def _emit_prev(im: Any) -> None:
+                self.preview_ready.emit(im)
+
             res = self.pipeline.run(
                 self.video_path,
                 config=self.config,
-                progress_cb=lambda frac, msg: self.progress.emit(frac, msg),
+                progress_cb=_emit_prog,
                 cancel_cb=lambda: self._cancelled,
-                preview_cb=lambda im: self.preview_ready.emit(im),
+                preview_cb=_emit_prev,
             )
             exported_paths: List[Path] = []
             if self._cancelled:
                 raise RuntimeError("build cancelled by user")
-            if getattr(res, "splat_scene", None) is not None:
-                if getattr(res, "splat_ply_path", None) is not None:
+            splat_sc_res = res.splat_scene
+            if splat_sc_res is not None:
+                if res.splat_ply_path is not None:
                     exported_paths.append(Path(res.splat_ply_path))
             elif self.export_options:
                 out_dir, auto_ply, auto_glb, auto_obj = self.export_options
@@ -811,7 +818,7 @@ class Native3DWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         app = QApplication.instance()
-        if app is not None:
+        if isinstance(app, QApplication):
             app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, False)
             font = QFont("Segoe UI Variable", 10)
             if not font.exactMatch():
@@ -835,7 +842,7 @@ class Native3DWindow(QMainWindow):
 
         self._build_start_t = 0.0
         self._last_logged_stage = ""
-        self._last_preview_rgb: Optional[np.ndarray] = None
+        self._last_preview_rgb: Optional[NDArray[Any]] = None
         self._last_fly_kf: int = -1
         self._scene_frustum_scale = 0.16
         self._gsplat_avail: bool = _safe_is_gsplat_available()
@@ -881,7 +888,7 @@ class Native3DWindow(QMainWindow):
     def pipeline(self, value: Any):
         self._pipeline = value
 
-    def showEvent(self, event):
+    def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         if not self._did_initial_render:
             self._did_initial_render = True
@@ -960,7 +967,7 @@ class Native3DWindow(QMainWindow):
         swatch_grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.swatch_buttons: Dict[str, M3SwatchButton] = {}
-        for s_idx, (k, p) in enumerate(M3_PALETTES.items()):
+        for s_idx, (_, p) in enumerate(M3_PALETTES.items()):
             s_btn = M3SwatchButton(p.swatch, tooltip=p.label)
             s_btn.clicked.connect(lambda _chk=False, key=p.key: self._on_swatch_clicked(key))
             swatch_grid.addWidget(s_btn, s_idx // 2, s_idx % 2)
@@ -1091,9 +1098,9 @@ class Native3DWindow(QMainWindow):
             ["Mesh (TSDF)", "3DGS Splats"],
             data=["tsdf", "3dgs"],
         )
-        if not self._gsplat_avail and len(self.recon_mode_combo._buttons) > 1:
-            self.recon_mode_combo._buttons[1].setEnabled(False)
-            self.recon_mode_combo._buttons[1].setToolTip("Requires gsplat CUDA backend")
+        if not self._gsplat_avail and len(self.recon_mode_combo.buttons) > 1:
+            self.recon_mode_combo.buttons[1].setEnabled(False)
+            self.recon_mode_combo.buttons[1].setToolTip("Requires gsplat CUDA backend")
         csetup_layout.addWidget(self.recon_mode_combo)
 
         self._depth_model_box = QWidget()
@@ -1621,7 +1628,7 @@ class Native3DWindow(QMainWindow):
 
         self.viewport_stack = QStackedWidget(viewport_container)
 
-        self.plotter = QtInteractor(self.viewport_stack, auto_update=False)
+        self.plotter: Any = QtInteractor(self.viewport_stack, auto_update=False)
         render_timer = getattr(self.plotter, "render_timer", None)
         if render_timer is not None and render_timer.isActive():
             render_timer.stop()
@@ -1794,13 +1801,13 @@ class Native3DWindow(QMainWindow):
         finally:
             self._syncing_preset = False
 
-    def _on_trim_changed(self, *_args):
+    def _on_trim_changed(self, *_args: Any) -> None:
         if hasattr(self, "start_sec_spin"):
             self._initial_start_sec = max(0.0, float(self.start_sec_spin.value()))
         if hasattr(self, "end_sec_spin"):
             self._initial_end_sec = max(0.0, float(self.end_sec_spin.value()))
 
-    def _on_recon_mode_changed(self, *_args):
+    def _on_recon_mode_changed(self, *_args: Any) -> None:
         is_3dgs = str(self.recon_mode_combo.currentData() or "tsdf") == "3dgs"
         self.depth_model_combo.setEnabled(not is_3dgs)
         if hasattr(self, "_depth_model_box"):
@@ -1814,8 +1821,8 @@ class Native3DWindow(QMainWindow):
                     if is_3dgs
                     else ""
                 )
-        if not self._gsplat_avail and len(self.recon_mode_combo._buttons) > 1:
-            self.recon_mode_combo._buttons[1].setEnabled(False)
+        if not self._gsplat_avail and len(self.recon_mode_combo.buttons) > 1:
+            self.recon_mode_combo.buttons[1].setEnabled(False)
         for chk_name in ("auto_glb_chk", "auto_obj_chk"):
             chk = getattr(self, chk_name, None)
             if chk is not None:
@@ -1834,7 +1841,7 @@ class Native3DWindow(QMainWindow):
         if hasattr(self, "statusBar"):
             self.statusBar().showMessage(f"Cleared {removed} cached stage folder(s)", 4000)
 
-    def _update_active_model_lbl(self, *args):
+    def _update_active_model_lbl(self, *args: Any) -> None:
         if str(self.recon_mode_combo.currentData() or "tsdf") == "3dgs":
             name_edit = getattr(self, "preset_name_edit", None)
             preset_name = (
@@ -1892,8 +1899,9 @@ class Native3DWindow(QMainWindow):
         self.setStyleSheet(build_m3_stylesheet(pal))
 
         for w in self.findChildren(QWidget):
-            if hasattr(w, "set_palette_colors"):
-                w.set_palette_colors(pal)
+            set_pal_fn = getattr(w, "set_palette_colors", None)
+            if callable(set_pal_fn):
+                set_pal_fn(pal)
 
         for k, btn in getattr(self, "swatch_buttons", {}).items():
             btn.blockSignals(True)
@@ -1930,10 +1938,11 @@ class Native3DWindow(QMainWindow):
         except Exception:
             pass
 
-    def _show_rgb_preview(self, rgb: np.ndarray):
+    def _show_rgb_preview(self, rgb: NDArray[Any]):
         self._last_preview_rgb = rgb
-        if hasattr(self, "preview_widget") and self.preview_widget is not None:
-            self.preview_widget.set_rgb_frame(rgb)
+        pw = getattr(self, "preview_widget", None)
+        if pw is not None:
+            pw.set_rgb_frame(rgb)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
@@ -1941,19 +1950,22 @@ class Native3DWindow(QMainWindow):
                 p = Path(url.toLocalFile())
                 if p.suffix.lower() in VIDEO_EXTS or p.suffix.lower() in SCENE_EXTS:
                     event.acceptProposedAction()
-                    if hasattr(self, "preview_widget") and self.preview_widget is not None:
-                        self.preview_widget.set_drag_hover(True)
+                    pw = getattr(self, "preview_widget", None)
+                    if pw is not None:
+                        pw.set_drag_hover(True)
                     return
         event.ignore()
 
-    def dragLeaveEvent(self, event):
-        if hasattr(self, "preview_widget") and self.preview_widget is not None:
-            self.preview_widget.set_drag_hover(False)
+    def dragLeaveEvent(self, event: Any) -> None:
+        pw = getattr(self, "preview_widget", None)
+        if pw is not None:
+            pw.set_drag_hover(False)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent):
-        if hasattr(self, "preview_widget") and self.preview_widget is not None:
-            self.preview_widget.set_drag_hover(False)
+        pw = getattr(self, "preview_widget", None)
+        if pw is not None:
+            pw.set_drag_hover(False)
         for url in event.mimeData().urls():
             p = Path(url.toLocalFile())
             if p.is_file() and (p.suffix.lower() in VIDEO_EXTS or p.suffix.lower() in SCENE_EXTS):
@@ -2010,7 +2022,7 @@ class Native3DWindow(QMainWindow):
                         if loaded_k is not None
                         else np.array([[900.0, 0.0, fsz[0] * 0.5], [0.0, 900.0, fsz[1] * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32)
                     )
-                    xyz_np = splat_sc.means.detach().cpu().numpy().astype(np.float32)
+                    xyz_np = np.asarray(splat_sc.means.detach().cpu(), dtype=np.float32)
                     scene = Scene3D(
                         points=xyz_np,
                         colors=np.full((len(xyz_np), 3), 180, dtype=np.uint8),
@@ -2046,15 +2058,17 @@ class Native3DWindow(QMainWindow):
                 m_uvs = None
                 m_tex = None
                 vcols = np.full((len(verts), 3), 185, dtype=np.uint8)
-                vis = getattr(loaded, "visual", None)
-                if getattr(vis, "kind", None) == "texture" and getattr(vis, "uv", None) is not None:
+                vis: Any = getattr(loaded, "visual", None)
+                uv_attr = getattr(vis, "uv", None)
+                vc_attr = getattr(vis, "vertex_colors", None)
+                if getattr(vis, "kind", None) == "texture" and uv_attr is not None:
                     mat = getattr(vis, "material", None)
                     img = getattr(mat, "baseColorTexture", None) or getattr(mat, "image", None)
                     if img is not None:
                         m_tex = np.asarray(img.convert("RGB"), dtype=np.uint8)
-                        m_uvs = np.asarray(vis.uv, dtype=np.float32)
-                elif getattr(vis, "vertex_colors", None) is not None and len(vis.vertex_colors) == len(verts):
-                    vcols = np.asarray(vis.vertex_colors[:, :3], dtype=np.uint8)
+                        m_uvs = np.asarray(uv_attr, dtype=np.float32)
+                elif vc_attr is not None and len(vc_attr) == len(verts):
+                    vcols = np.asarray(vc_attr[:, :3], dtype=np.uint8)
                 scene = Scene3D(
                     points=verts,
                     colors=vcols,
@@ -2071,8 +2085,9 @@ class Native3DWindow(QMainWindow):
             else:
                 pts = np.asarray(getattr(loaded, "vertices", loaded), dtype=np.float32)
                 cols = np.full((len(pts), 3), 185, dtype=np.uint8)
-                if hasattr(loaded, "colors") and loaded.colors is not None and len(loaded.colors) == len(pts):
-                    cols = np.asarray(loaded.colors[:, :3], dtype=np.uint8)
+                loaded_cols: Any = getattr(loaded, "colors", None)
+                if loaded_cols is not None and len(loaded_cols) == len(pts):
+                    cols = np.asarray(loaded_cols[:, :3], dtype=np.uint8)
                 scene = Scene3D(
                     points=pts,
                     colors=cols,
@@ -2145,10 +2160,8 @@ class Native3DWindow(QMainWindow):
             self.max_frames_spin.setRange(4, 100000)
             self.max_frames_spin.set_slider_max(120)
             self.max_frames_spin.setToolTip("Unknown frame count stream")
-        result_matches = (
-            self.current_result is not None
-            and (self.current_video is None or self.current_result.video_data.path == path)
-        )
+        cur_res_open = self.current_result
+        result_matches = cur_res_open is not None and cur_res_open.video_data.path == path
         if not result_matches and total > 0:
             self.kf_slider.blockSignals(True)
             self.kf_slider.setRange(0, max(0, total - 1))
@@ -2160,7 +2173,7 @@ class Native3DWindow(QMainWindow):
         self.video_info_lbl.setText(
             f"{path.name}  ·  {dur:.1f}s  ·  {w}×{h} @ {fps:.0f}fps"
         )
-        if ok and bgr is not None:
+        if ok and getattr(bgr, "size", 0) > 0:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             self._show_rgb_preview(rgb)
         self._log_milestone(f"Loaded video '{path.name}' ({dur:.1f}s, {w}x{h})")
@@ -2177,7 +2190,8 @@ class Native3DWindow(QMainWindow):
     def start_reconstruction(self):
         if self.worker is not None and self.worker.isRunning():
             return
-        if self.current_video is None or not self.current_video.exists():
+        cur_video = self.current_video
+        if cur_video is None or not cur_video.exists():
             out_dir = Path(self.out_dir_edit.text().strip() or "outputs")
             demo_path = out_dir / "demo_courtyard.mp4"
             dur = float(self.demo_sec_spin.value())
@@ -2185,6 +2199,8 @@ class Native3DWindow(QMainWindow):
 
             generate_demo_video(demo_path, duration_sec=dur, fps=24, width=560, height=360)
             self.set_video_path(demo_path)
+            cur_video = self.current_video
+        assert cur_video is not None
 
         self.fly_timer.stop()
         self.fly_btn.setText("Fly")
@@ -2210,7 +2226,7 @@ class Native3DWindow(QMainWindow):
         self.stage_pill.setText("Scanning video")
         self.status_lbl.setText("Scanning video keyframes...")
         self._log_milestone(
-            f"Started build on {self.current_video.name} (keyframes={preset.max_frames}, res={preset.max_dim}px)"
+            f"Started build on {cur_video.name} (keyframes={preset.max_frames}, res={preset.max_dim}px)"
         )
 
         out_dir = Path(self.out_dir_edit.text().strip() or "outputs")
@@ -2231,7 +2247,7 @@ class Native3DWindow(QMainWindow):
 
         self.worker = ReconstructWorker(
             self._pipeline,
-            self.current_video,
+            cur_video,
             config=None,
             export_options=export_opts,
             preset=preset,
@@ -2248,7 +2264,7 @@ class Native3DWindow(QMainWindow):
         if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and hasattr(self, "splat_viewport"):
             if self.viewport_stack.currentIndex() != 1:
                 self.viewport_stack.setCurrentIndex(1)
-            self.splat_viewport.set_preview_image(rgb, hud_text=f"Live 3DGS preview  |  {self.status_lbl.text()}")
+            self.splat_viewport.set_preview_image(cast(NDArray[Any], rgb), hud_text=f"Live 3DGS preview  |  {self.status_lbl.text()}")
 
     def _on_worker_progress(self, frac: float, msg: str):
         self.prog_bar.setValue(int(round(frac * 100)))
@@ -2294,10 +2310,11 @@ class Native3DWindow(QMainWindow):
             self._log_milestone(milestone_txt)
 
     def request_cancel(self):
-        if getattr(self, "worker", None) is not None and self.worker.isRunning():
+        w_cur = self.worker
+        if w_cur is not None and w_cur.isRunning():
             self.status_lbl.setText("Cancelling build...")
             self.stage_pill.setText("Cancelling")
-            self.worker.request_cancel()
+            w_cur.request_cancel()
             self.cancel_btn.setEnabled(False)
 
     def _on_worker_done(
@@ -2362,16 +2379,17 @@ class Native3DWindow(QMainWindow):
             self.status_lbl.setText(f"Failed: {err}")
             self._log_milestone(f"ERROR: {err}")
             QMessageBox.critical(self, "Reconstruction Failed", err)
-        prev_splat = getattr(self.current_result, "splat_scene", None) if self.current_result is not None else None
-        if prev_splat is not None and _safe_is_gsplat_available():
+        cur_res = self.current_result
+        prev_splat = getattr(cur_res, "splat_scene", None) if cur_res is not None else None
+        if cur_res is not None and prev_splat is not None and _safe_is_gsplat_available():
             self._set_viewport_mode(True)
             self.splat_viewport.set_scene(
                 prev_splat,
-                self.current_result.scene.poses,
-                intrinsics=self.current_result.scene.intrinsics,
-                frame_size=self.current_result.scene.frame_size,
+                cur_res.scene.poses,
+                intrinsics=cur_res.scene.intrinsics,
+                frame_size=cur_res.scene.frame_size,
             )
-        elif self.current_result is not None:
+        elif cur_res is not None:
             self._set_viewport_mode(False)
             self.refresh_3d_actors()
         else:
@@ -2594,8 +2612,8 @@ class Native3DWindow(QMainWindow):
 
             valid_poses = [p for p in scene.poses if p.valid]
             frust_step = max(1, len(valid_poses) // 24)
-            all_f_pts = []
-            all_f_lines = []
+            all_f_pts: List[NDArray[Any]] = []
+            all_f_lines: List[NDArray[Any]] = []
             pt_offset = 0
 
             for p_i, pose in enumerate(valid_poses):
@@ -2638,8 +2656,8 @@ class Native3DWindow(QMainWindow):
                 med_step = 0.15
             max_seg_step = max(0.65, 2.5 * med_step)
 
-            valid_segs = []
-            pts_list = []
+            valid_segs: List[int] = []
+            pts_list: List[NDArray[Any]] = []
             for k in range(len(scene.poses) - 1):
                 p1 = scene.poses[k]
                 p2 = scene.poses[k + 1]
@@ -2722,7 +2740,7 @@ class Native3DWindow(QMainWindow):
         cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, self._pending_scrub_idx))
         ok, bgr = cap.read()
         cap.release()
-        if ok and bgr is not None:
+        if ok and getattr(bgr, "size", 0) > 0:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             self._show_rgb_preview(rgb)
 
@@ -2860,7 +2878,7 @@ class Native3DWindow(QMainWindow):
             f1_c = np.asarray(poses[i1].r_wc, dtype=np.float32) @ np.array([0.0, 0.0, look_d], dtype=np.float32) + p1_c
             eye_c = (1.0 - alpha) * p0_c + alpha * p1_c
             foc_c = (1.0 - alpha) * f0_c + alpha * f1_c
-            self.splat_viewport.camera._set_eye_target(eye_c, foc_c)
+            self.splat_viewport.camera.set_eye_target(eye_c, foc_c)
             self.splat_viewport.render_interactive()
             return
 
@@ -2982,7 +3000,7 @@ class Native3DWindow(QMainWindow):
         n_frames = max(12, int(n_frames))
         fps = max(10, int(fps))
         splat_sc = getattr(self.current_result, "splat_scene", None)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fourcc = cv2.VideoWriter.fourcc(*"mp4v")
 
         if self.viewport_stack.currentIndex() == 1 and splat_sc is not None and _safe_is_gsplat_available():
             from src.gsplat_engine import render_view
@@ -3001,7 +3019,7 @@ class Native3DWindow(QMainWindow):
             try:
                 for k in range(n_frames):
                     cam.yaw = orig_yaw + (2.0 * np.pi * k / float(n_frames))
-                    cam._clamp_above_floor(adjust_target=False)
+                    cam.clamp_above_floor(adjust_target=False)
                     k_mat = cam.get_intrinsics(rw, rh)
                     rgb = render_view(splat_sc, c2w=cam.get_c2w(), K=k_mat, width=rw, height=rh)
                     writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
@@ -3019,6 +3037,7 @@ class Native3DWindow(QMainWindow):
             up0 = np.array(self.plotter.camera.up, dtype=np.float64)
             rel0 = pos0 - foc0
             first_img = self.plotter.screenshot(return_img=True)
+            assert first_img is not None
             rh, rw = int(first_img.shape[0]), int(first_img.shape[1])
             writer = cv2.VideoWriter(str(out_path), fourcc, float(fps), (rw, rh))
             try:
@@ -3029,7 +3048,7 @@ class Native3DWindow(QMainWindow):
                     rz = -rel0[0] * sa + rel0[2] * ca
                     self.plotter.camera.position = tuple((foc0 + np.array([rx, rel0[1], rz])).tolist())
                     self.plotter.reset_camera_clipping_range()
-                    img = self.plotter.screenshot(return_img=True)
+                    img = np.asarray(self.plotter.screenshot(return_img=True), dtype=np.uint8)
                     writer.write(cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR))
                     if k % 15 == 0:
                         self.status_lbl.setText(f"Rendering turntable... ({k + 1}/{n_frames})")
@@ -3047,13 +3066,14 @@ class Native3DWindow(QMainWindow):
         self._log_milestone(f"Saved 360 turntable ({n_frames}f @ {fps}fps) -> {out_path}")
         return out_path
 
-    def closeEvent(self, event):
+    def closeEvent(self, event: Any) -> None:
         self.elapsed_timer.stop()
         self.fly_timer.stop()
-        if getattr(self, "worker", None) is not None and self.worker.isRunning():
+        w_cur = self.worker
+        if w_cur is not None and w_cur.isRunning():
             try:
-                self.worker.request_cancel()
-                self.worker.wait(5000)
+                w_cur.request_cancel()
+                w_cur.wait(5000)
             except Exception:
                 pass
         self._release_active_splat_scene()

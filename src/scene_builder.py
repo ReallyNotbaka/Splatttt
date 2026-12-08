@@ -3,18 +3,33 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import open3d as o3d
 import open3d.core as o3c
 from scipy.ndimage import distance_transform_edt
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 import torch
 import torch.nn.functional as F
 import trimesh
+import trimesh.visual
+import trimesh.visual.material
 from src.pose_tracker import CameraPose
 from src.video_ingest import VideoFrame
+
+
+def _o3c_tensor(arr: Any, dtype: Any = None, device: Any = None) -> o3c.Tensor:
+    # open3d stubs reject numpy arrays / Device keywords on Tensor.__init__
+    cls = cast(Any, o3c.Tensor)
+    if dtype is not None and device is not None:
+        return cls(arr, dtype=dtype, device=device)
+    if dtype is not None:
+        return cls(arr, dtype=dtype)
+    if device is not None:
+        return cls(arr, device=device)
+    return cls(arr)
 
 
 def _chunked_index_add(
@@ -44,22 +59,22 @@ LAST_STAGE4_TELEMETRY: Dict[str, Any] = {}
 
 @dataclass
 class Scene3D:
-    points: np.ndarray          # (N, 3) float32
-    colors: np.ndarray          # (N, 3) uint8
-    normals: np.ndarray         # (N, 3) float32
-    mesh_vertices: np.ndarray   # (M, 3) float32
-    mesh_faces: np.ndarray      # (F, 3) int32
-    mesh_colors: np.ndarray     # (M, 3) uint8
+    points: NDArray[Any]          # (N, 3) float32
+    colors: NDArray[Any]          # (N, 3) uint8
+    normals: NDArray[Any]         # (N, 3) float32
+    mesh_vertices: NDArray[Any]   # (M, 3) float32
+    mesh_faces: NDArray[Any]      # (F, 3) int32
+    mesh_colors: NDArray[Any]     # (M, 3) uint8
     poses: List[CameraPose]
-    intrinsics: np.ndarray
+    intrinsics: NDArray[Any]
     frame_size: tuple[int, int] # (w, h)
-    mesh_uvs: Optional[np.ndarray] = None      # (M, 2) float32 OpenGL UV (v=0 bottom, v=1 top)
-    mesh_texture: Optional[np.ndarray] = None  # (S, S, 3) uint8 RGB top-down image
+    mesh_uvs: Optional[NDArray[Any]] = None      # (M, 2) float32 OpenGL UV (v=0 bottom, v=1 top)
+    mesh_texture: Optional[NDArray[Any]] = None  # (S, S, 3) uint8 RGB top-down image
 
 
 def pose_to_world_camera(
     pose: CameraPose, look_dist: float = 2.5
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
     r_world = WORLD_FLIP @ pose.r_wc.astype(np.float32)
     cam_pos = WORLD_FLIP @ pose.t_wc.astype(np.float32)
     forward = r_world @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
@@ -71,9 +86,9 @@ def pose_to_world_camera(
 def build_frustum_lines(
     pose: CameraPose,
     frame_size: tuple[int, int],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     scale: float = 0.14,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[NDArray[Any], NDArray[Any]]:
     w, h = frame_size
     fx, fy = float(intrinsics[0, 0]), float(intrinsics[1, 1])
     cx, cy = float(intrinsics[0, 2]), float(intrinsics[1, 2])
@@ -106,16 +121,16 @@ def build_frustum_lines(
     return world_pts, lines
 
 
-def _refine_multiview_depths_gpu(
-    depths: List[np.ndarray],
-    masks: List[np.ndarray],
+def refine_multiview_depths_gpu(
+    depths: List[NDArray[Any]],
+    masks: List[NDArray[Any]],
     poses: List[CameraPose],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     valid_indices: List[int],
     device: str = "cuda",
     cancel_cb: Optional[Callable[[], bool]] = None,
     scene_type: str = "indoor",
-) -> tuple[List[np.ndarray], List[np.ndarray]]:
+) -> tuple[List[NDArray[Any]], List[NDArray[Any]]]:
     dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     h, w = depths[0].shape
     fx, fy = float(intrinsics[0, 0]), float(intrinsics[1, 1])
@@ -127,33 +142,37 @@ def _refine_multiview_depths_gpu(
 
     forwards = np.array([p.r_wc[:, 2] for p in poses], dtype=np.float32)
     uu, vv = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    rx_t = torch.from_numpy((uu - cx) / fx).to(dev)
-    ry_t = torch.from_numpy((vv - cy) / fy).to(dev)
-    cw_t = torch.from_numpy(center_w).to(dev)
+    rx_t = torch.as_tensor((uu - cx) / fx).to(dev)
+    ry_t = torch.as_tensor((vv - cy) / fy).to(dev)
+    cw_t = torch.as_tensor(center_w).to(dev)
 
     is_sub = len(depths) == len(valid_indices)
     idx_to_sub = {idx: k for k, idx in enumerate(valid_indices)} if is_sub else {i: i for i in range(len(depths))}
-    get_d = lambda idx: depths[idx_to_sub[idx]]
-    get_m = lambda idx: masks[idx_to_sub[idx]]
+
+    def _get_d(idx: int) -> NDArray[Any]:
+        return depths[idx_to_sub[idx]]
+
+    def _get_m(idx: int) -> NDArray[Any]:
+        return masks[idx_to_sub[idx]]
 
     fused_depths = [d.copy() for d in depths]
     clean_masks = [m.copy() for m in masks]
 
     # Pre-upload depths & masks once to GPU if <= 420 views (~150MB total)
-    gpu_depths = {}
-    gpu_masks = {}
+    gpu_depths: Dict[int, torch.Tensor] = {}
+    gpu_masks: Dict[int, torch.Tensor] = {}
     if dev == "cuda" and len(valid_indices) <= 420:
         for idx in valid_indices:
-            gpu_depths[idx] = torch.from_numpy(get_d(idx)).to(dev)
-            gpu_masks[idx] = torch.from_numpy(get_m(idx)).to(dev)
+            gpu_depths[idx] = torch.as_tensor(_get_d(idx)).to(dev)
+            gpu_masks[idx] = torch.as_tensor(_get_m(idx)).to(dev)
 
-    def _fetch_d(idx: int):
-        return gpu_depths[idx] if idx in gpu_depths else torch.from_numpy(get_d(idx)).to(dev)
+    def _fetch_d(idx: int) -> torch.Tensor:
+        return gpu_depths[idx] if idx in gpu_depths else torch.as_tensor(_get_d(idx)).to(dev)
 
-    def _fetch_m(idx: int):
-        return gpu_masks[idx] if idx in gpu_masks else torch.from_numpy(get_m(idx)).to(dev)
+    def _fetch_m(idx: int) -> torch.Tensor:
+        return gpu_masks[idx] if idx in gpu_masks else torch.as_tensor(_get_m(idx)).to(dev)
 
-    raw_fused_list = []
+    raw_fused_list: List[Tuple[int, NDArray[Any]]] = []
     valid_ts = np.array([poses[k].t_wc for k in valid_indices], dtype=np.float32)
     if len(valid_indices) >= 2:
         consec_steps = [
@@ -165,10 +184,10 @@ def _refine_multiview_depths_gpu(
         med_step = 0.20
     d_scale = max(1.0 if scene_type == "outdoor" else 0.60, 3.0 * med_step)
 
-    R_all = torch.from_numpy(
+    R_all = torch.as_tensor(
         np.stack([p.r_wc for p in poses]).astype(np.float32)
     ).to(dev)
-    T_all = torch.from_numpy(
+    T_all = torch.as_tensor(
         np.stack([p.t_wc for p in poses]).astype(np.float32)
     ).to(dev)
 
@@ -180,10 +199,10 @@ def _refine_multiview_depths_gpu(
             cos_dots = forwards[valid_indices] @ forwards[i]
             d_trans = np.linalg.norm(valid_ts - poses[i].t_wc.astype(np.float32), axis=-1)
             spatial_scores = cos_dots / (1.0 + d_trans / d_scale)
-            nbr_candidates = [
-                valid_indices[k]
-                for k in np.argsort(spatial_scores)[::-1]
-                if valid_indices[k] != i and cos_dots[k] > 0.45 and d_trans[k] <= (4.5 * d_scale)
+            nbr_candidates: List[int] = [
+                int(valid_indices[int(k)])
+                for k in np.argsort(spatial_scores)[::-1].tolist()
+                if valid_indices[int(k)] != i and cos_dots[int(k)] > 0.45 and d_trans[int(k)] <= (4.5 * d_scale)
             ]
             if len(valid_indices) > 40 and len(nbr_candidates) > 12:
                 nbr_candidates = nbr_candidates[:6] + nbr_candidates[6::2][:6]
@@ -294,15 +313,16 @@ def _refine_multiview_depths_gpu(
             else:
                 mv_ok_t = torch.ones((h, w), dtype=torch.bool, device=dev)
 
-            packed_out = torch.stack(
-                [d_fused, mv_ok_t.to(torch.float32)], dim=0
-            ).cpu().numpy()
-            d_fused_np = packed_out[0].astype(np.float32)
+            packed_out = np.asarray(
+                torch.stack([d_fused, mv_ok_t.to(torch.float32)], dim=0).cpu(),
+                dtype=np.float32,
+            )
+            d_fused_np = np.ascontiguousarray(packed_out[0], dtype=np.float32)
             mv_ok = packed_out[1] > 0.5
             raw_fused_list.append((i, d_fused_np))
 
             out_k = idx_to_sub[i] if is_sub else i
-            clean_masks[out_k] = get_m(i) & mv_ok
+            clean_masks[out_k] = _get_m(i) & mv_ok
 
     gpu_depths.clear()
     gpu_masks.clear()
@@ -314,7 +334,7 @@ def _refine_multiview_depths_gpu(
     if raw_fused_list:
         sigma_c = 0.05
 
-        def _filter_job(item):
+        def _filter_job(item: Tuple[int, NDArray[Any]]) -> Tuple[int, NDArray[Any]]:
             idx_item, arr_item = item
             return idx_item, cv2.bilateralFilter(arr_item, d=5, sigmaColor=sigma_c, sigmaSpace=2.0)
 
@@ -329,19 +349,19 @@ def _refine_multiview_depths_gpu(
 
 
 def _recolor_and_orient_vertices_gpu(
-    verts_colmap: np.ndarray,
-    norms_colmap: np.ndarray,
-    fallback_cols: np.ndarray,
+    verts_colmap: NDArray[Any],
+    norms_colmap: NDArray[Any],
+    fallback_cols: NDArray[Any],
     frames: List[VideoFrame],
-    depths: List[np.ndarray],
-    masks: List[np.ndarray],
+    depths: List[NDArray[Any]],
+    masks: List[NDArray[Any]],
     poses: List[CameraPose],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     valid_indices: List[int],
     device: str = "cuda",
     cancel_cb: Optional[Callable[[], bool]] = None,
     scene_type: str = "indoor",
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]:
     if len(verts_colmap) == 0:
         return fallback_cols, np.zeros_like(verts_colmap), np.zeros(0, dtype=np.float32)
 
@@ -352,20 +372,24 @@ def _recolor_and_orient_vertices_gpu(
 
     # if video has 500-1500+ frames, pick up to 240 evenly spaced views for fast crisp recoloring
     if len(valid_indices) > 240:
-        pick = np.linspace(0, len(valid_indices) - 1, 240, dtype=int)
-        recolor_ids = [valid_indices[k] for k in pick]
+        pick = np.linspace(0, len(valid_indices) - 1, 240, dtype=int).tolist()
+        recolor_ids: List[int] = [int(valid_indices[int(k)]) for k in pick]
     else:
         recolor_ids = list(valid_indices)
 
     is_sub = len(depths) == len(valid_indices)
     idx_to_sub = {idx: k for k, idx in enumerate(valid_indices)} if is_sub else {i: i for i in range(len(depths))}
-    get_d = lambda idx: depths[idx_to_sub[idx]]
-    get_m = lambda idx: masks[idx_to_sub[idx]]
+
+    def _get_d2(idx: int) -> NDArray[Any]:
+        return depths[idx_to_sub[idx]]
+
+    def _get_m2(idx: int) -> NDArray[Any]:
+        return masks[idx_to_sub[idx]]
 
     m = len(verts_colmap)
-    verts_t = torch.from_numpy(verts_colmap.astype(np.float32)).to(dev)
-    norms_t = F.normalize(torch.from_numpy(norms_colmap.astype(np.float32)).to(dev), dim=-1)
-    tsdf_cols_t = torch.from_numpy(fallback_cols.astype(np.float32)).to(dev)
+    verts_t = torch.as_tensor(verts_colmap.astype(np.float32)).to(dev)
+    norms_t = F.normalize(torch.as_tensor(norms_colmap.astype(np.float32)).to(dev), dim=-1)
+    tsdf_cols_t = torch.as_tensor(fallback_cols.astype(np.float32)).to(dev)
 
     sharp_vals = np.array([frames[i].sharpness for i in recolor_ids], dtype=np.float32)
     med_sharp = max(1.0, float(np.median(sharp_vals)))
@@ -379,8 +403,8 @@ def _recolor_and_orient_vertices_gpu(
             if cancel_cb and (count_recolor % 16 == 0) and cancel_cb():
                 raise RuntimeError("build cancelled by user")
 
-            r_wc = torch.from_numpy(poses[i].r_wc.astype(np.float32)).to(dev)
-            t_wc = torch.from_numpy(poses[i].t_wc.astype(np.float32)).to(dev)
+            r_wc = torch.as_tensor(poses[i].r_wc.astype(np.float32)).to(dev)
+            t_wc = torch.as_tensor(poses[i].t_wc.astype(np.float32)).to(dev)
 
             pts_c = (verts_t - t_wc.unsqueeze(0)) @ r_wc
             z = pts_c[:, 2]
@@ -399,8 +423,8 @@ def _recolor_and_orient_vertices_gpu(
             vis_idx = torch.nonzero(inside, as_tuple=False).squeeze(-1)
             grid = torch.stack([u_n[vis_idx], v_n[vis_idx]], dim=-1).view(1, 1, -1, 2)
 
-            d_img = torch.from_numpy(get_d(i)).to(dev).view(1, 1, h, w)
-            m_img = torch.from_numpy(get_m(i).astype(np.float32)).to(dev).view(1, 1, h, w)
+            d_img = torch.as_tensor(_get_d2(i)).to(dev).view(1, 1, h, w)
+            m_img = torch.as_tensor(_get_m2(i).astype(np.float32)).to(dev).view(1, 1, h, w)
 
             z_obs = F.grid_sample(d_img, grid, mode="bilinear", padding_mode="border", align_corners=True).view(-1)
             m_obs = (
@@ -423,7 +447,7 @@ def _recolor_and_orient_vertices_gpu(
             grid_ok = grid[:, :, vis_ok, :]
 
             rgb_t = (
-                torch.from_numpy(np.ascontiguousarray(frames[i].rgb))
+                torch.as_tensor(np.ascontiguousarray(frames[i].rgb))
                 .to(dev)
                 .float()
                 .permute(2, 0, 1)
@@ -455,14 +479,14 @@ def _recolor_and_orient_vertices_gpu(
             dir_acc[ok_idx] += view_dir * score
             w_acc[ok_idx] += score
 
-        w_flat = w_acc.squeeze(-1).cpu().numpy().astype(np.float32)
+        w_flat = np.asarray(w_acc.squeeze(-1).cpu(), dtype=np.float32)
         has_col = w_flat > 1e-6
         recolored = fallback_cols.copy()
         if np.any(has_col):
-            blended = (col_acc / torch.clamp(w_acc, min=1e-6)).cpu().numpy()
+            blended = np.asarray((col_acc / torch.clamp(w_acc, min=1e-6)).cpu(), dtype=np.float32)
             recolored[has_col] = np.clip(np.round(blended[has_col]), 0, 255).astype(np.uint8)
 
-        vis_dirs = F.normalize(dir_acc, dim=-1).cpu().numpy().astype(np.float32)
+        vis_dirs = np.asarray(F.normalize(dir_acc, dim=-1).cpu(), dtype=np.float32)
 
     del verts_t, norms_t, tsdf_cols_t, col_acc, dir_acc, w_acc
     if dev == "cuda":
@@ -471,12 +495,15 @@ def _recolor_and_orient_vertices_gpu(
     return recolored, vis_dirs, w_flat
 
 
+_refine_multiview_depths_gpu = refine_multiview_depths_gpu
+
+
 def _fill_floor_grid_holes(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    cols: np.ndarray,
-    norms: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    verts: NDArray[Any],
+    faces: NDArray[Any],
+    cols: NDArray[Any],
+    norms: NDArray[Any],
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
     # fills enclosed unfilmed floor holes using distance-transform color/height copy (zero black bleed!)
     if len(verts) < 1000 or len(faces) < 1000:
         return verts, faces, cols, norms
@@ -491,14 +518,16 @@ def _fill_floor_grid_holes(
         return verts, faces, cols, norms
 
     cell = 0.025
-    xmin, zmin = verts[:, [0, 2]].min(axis=0) - 0.40
-    xmax, zmax = verts[:, [0, 2]].max(axis=0) + 0.40
+    mins_xz = verts[:, [0, 2]].min(axis=0) - 0.40
+    maxs_xz = verts[:, [0, 2]].max(axis=0) + 0.40
+    xmin, zmin = float(mins_xz[0]), float(mins_xz[1])
+    xmax, zmax = float(maxs_xz[0]), float(maxs_xz[1])
     gw = int(np.ceil((xmax - xmin) / cell)) + 2
     gh = int(np.ceil((zmax - zmin) / cell)) + 2
     if gw < 16 or gh < 16 or gw > 800 or gh > 800:
         return verts, faces, cols, norms
 
-    def to_grid(pts_3d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def to_grid(pts_3d: NDArray[Any]) -> tuple[NDArray[Any], NDArray[Any]]:
         gx = np.clip(np.round((pts_3d[:, 0] - xmin) / cell).astype(np.int32), 0, gw - 1)
         gz = np.clip(np.round((pts_3d[:, 2] - zmin) / cell).astype(np.int32), 0, gh - 1)
         return gx, gz
@@ -542,7 +571,7 @@ def _fill_floor_grid_holes(
     room_closed[:, -1] = False
     ff_img = (~room_closed).astype(np.uint8)
     exterior_mask = np.zeros((gh + 2, gw + 2), dtype=np.uint8)
-    cv2.floodFill(ff_img, exterior_mask, (0, 0), 2)
+    cv2.floodFill(ff_img, exterior_mask, (0, 0), (2.0,))
     is_exterior = (ff_img == 2)
 
     # Bridge unfilmed standing spot using morphological closing strictly inside non-exterior, non-obstacle room interior
@@ -557,9 +586,13 @@ def _fill_floor_grid_holes(
     floor_rgb_grid = np.zeros((gh, gw, 3), dtype=np.float32)
     floor_rgb_grid[has_floor] = f_c_sum[has_floor] / f_cnt[has_floor, None]
 
-    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(floor_hole.astype(np.uint8), connectivity=8)
+    cv2_any: Any = cv2
+    cc_out = cv2_any.connectedComponentsWithStats(floor_hole.astype(np.uint8), connectivity=8)
+    num_lbl = int(cc_out[0])
+    labels: NDArray[Any] = np.asarray(cc_out[1])
+    stats: NDArray[Any] = np.asarray(cc_out[2])
     floor_dil = cv2.dilate(has_floor.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0
-    support_dil = floor_dil | cv2.dilate(obstacle_mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0
+    support_dil = floor_dil | (cv2.dilate(obstacle_mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0)
 
     patch_mask = np.zeros((gh, gw), dtype=bool)
     for lbl in range(1, num_lbl):
@@ -583,7 +616,8 @@ def _fill_floor_grid_holes(
         return verts, faces, cols, norms
 
     # use nearest-valid-floor-pixel EDT so empty [0,0,0] cells can NEVER bleed black into the floor!
-    _, (nn_y, nn_x) = distance_transform_edt(~has_floor, return_indices=True)
+    edt_out: Any = distance_transform_edt(~has_floor, return_distances=True, return_indices=True)
+    nn_y, nn_x = edt_out[1][0], edt_out[1][1]
     filled_rgb = floor_rgb_grid[nn_y, nn_x]
     filled_y = floor_y_grid[nn_y, nn_x]
 
@@ -629,14 +663,14 @@ def _fill_floor_grid_holes(
     else:
         tiled_grain = np.zeros((gh, gw, 3), dtype=np.float32)
 
-    dist_inside = distance_transform_edt(~has_floor).astype(np.float32)
+    dist_inside = np.asarray(distance_transform_edt(~has_floor), dtype=np.float32)
     feather = np.clip(dist_inside / 4.0, 0.0, 1.0)
     smooth_y = cv2.GaussianBlur(filled_y, (9, 9), 0)
     final_rgb = np.clip(inpainted_rgb + 0.75 * feather[:, :, None] * tiled_grain, 0.0, 255.0)
 
     # expand patch_ext by 9x9 with 0mm -> -5mm underlap, strictly clipped inside room perimeter
     patch_ext = (cv2.dilate(patch_mask.astype(np.uint8), np.ones((9, 9), dtype=np.uint8)) > 0) & (~is_exterior)
-    dist_outside = distance_transform_edt(~patch_mask).astype(np.float32)
+    dist_outside = np.asarray(distance_transform_edt(~patch_mask), dtype=np.float32)
     underlap = np.clip(dist_outside / 4.0, 0.0, 1.0) * 0.005
     final_y = smooth_y - underlap
     ys, xs = np.nonzero(patch_ext)
@@ -676,12 +710,12 @@ def _fill_floor_grid_holes(
 
 
 def _bilateral_polish_flat_surfaces(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    cols: np.ndarray,
-    norms: np.ndarray,
+    verts: NDArray[Any],
+    faces: NDArray[Any],
+    cols: NDArray[Any],
+    norms: NDArray[Any],
     device: str = "cuda",
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[NDArray[Any], NDArray[Any]]:
     # 6 iterations of Bilateral Face-Normal Filtering (sigma_r = 18 deg)
     # + 4 passes of Normal-Guided Vertex Projection with +-0.025m clamp
     # + 2 iterations of exposure-seam color blending on flat same-tone surfaces
@@ -694,7 +728,8 @@ def _bilateral_polish_flat_surfaces(
     chunk_e = 2_000_000
 
     with torch.no_grad():
-        faces_t = torch.from_numpy(faces).long().to(dev)
+        torch_la: Any = torch.linalg
+        faces_t = torch.as_tensor(faces).long().to(dev)
 
         # 1. Extract edge-adjacent face pairs (dual graph)
         edges = torch.cat([faces_t[:, [0, 1]], faces_t[:, [1, 2]], faces_t[:, [2, 0]]], dim=0)
@@ -720,14 +755,14 @@ def _bilateral_polish_flat_surfaces(
 
         new_verts = verts.copy()
         if len(src_t) > 0:
-            verts_t = torch.from_numpy(verts).float().to(dev)
+            verts_t = torch.as_tensor(verts).float().to(dev)
             v0 = verts_t[faces_t[:, 0]]
             v1 = verts_t[faces_t[:, 1]]
             v2 = verts_t[faces_t[:, 2]]
             centroids = (v0 + v1 + v2) / 3.0
             cross = torch.cross(v1 - v0, v2 - v0, dim=-1)
             del v0, v1, v2
-            cross_norm = torch.norm(cross, dim=-1, keepdim=True)
+            cross_norm = torch_la.vector_norm(cross, dim=-1, keepdim=True)
             areas = 0.5 * cross_norm
             normals = cross / torch.clamp(cross_norm, min=1e-8)
             del cross, cross_norm
@@ -736,7 +771,7 @@ def _bilateral_polish_flat_surfaces(
             d_s = torch.empty(n_dual, dtype=torch.float32, device=dev)
             for st in range(0, n_dual, chunk_e):
                 en = min(st + chunk_e, n_dual)
-                d_s[st:en] = torch.norm(centroids[src_t[st:en]] - centroids[dst_t[st:en]], dim=-1)
+                d_s[st:en] = torch_la.vector_norm(centroids[src_t[st:en]] - centroids[dst_t[st:en]], dim=-1)
             sigma_s = torch.clamp(torch.mean(d_s), min=0.005)
             w_s = torch.exp(-(d_s ** 2) / (2.0 * sigma_s ** 2))
             del d_s
@@ -756,7 +791,7 @@ def _bilateral_polish_flat_surfaces(
                     w_r = torch.exp(-(ang ** 2) / (2.0 * sigma_r ** 2))
                     w_tot = areas[d_c].squeeze(-1) * w_s[st:en] * w_r
                     acc_n.index_add_(0, s_c, n_dst * w_tot.unsqueeze(-1))
-                normals = acc_n / torch.clamp(torch.norm(acc_n, dim=-1, keepdim=True), min=1e-8)
+                normals = acc_n / torch.clamp(torch_la.vector_norm(acc_n, dim=-1, keepdim=True), min=1e-8)
                 del acc_n
             del src_t, dst_t, w_s, areas
 
@@ -788,12 +823,12 @@ def _bilateral_polish_flat_surfaces(
                 del sum_disp
 
                 cum_disp = v_curr - v_orig
-                disp_norm = torch.norm(cum_disp, dim=-1, keepdim=True)
+                disp_norm = torch_la.vector_norm(cum_disp, dim=-1, keepdim=True)
                 scale = torch.clamp(0.025 / torch.clamp(disp_norm, min=1e-6), max=1.0)
                 v_curr = v_orig + cum_disp * scale
                 del cum_disp, disp_norm, scale
 
-            new_verts = v_curr.cpu().numpy().astype(np.float32)
+            new_verts = np.asarray(v_curr.cpu(), dtype=np.float32)
             del v_orig, v_curr, v_incident, f_incident, cnt, centroids, normals
         else:
             del src_t, dst_t
@@ -802,8 +837,8 @@ def _bilateral_polish_flat_surfaces(
             torch.cuda.empty_cache()
 
         # 2. Exposure-seam color blending on flat same-tone walls/doors (2 iterations, chunked)
-        cols_t = torch.from_numpy(cols.astype(np.float32)).to(dev)
-        norms_t = torch.from_numpy(norms.astype(np.float32)).to(dev)
+        cols_t = torch.as_tensor(cols.astype(np.float32)).to(dev)
+        norms_t = torch.as_tensor(norms.astype(np.float32)).to(dev)
 
         u_t = torch.cat([faces_t[:, 0], faces_t[:, 1], faces_t[:, 2]], dim=0)
         v_t = torch.cat([faces_t[:, 1], faces_t[:, 2], faces_t[:, 0]], dim=0)
@@ -811,7 +846,9 @@ def _bilateral_polish_flat_surfaces(
         b_t = torch.cat([v_t, u_t], dim=0)
         del u_t, v_t, faces_t
 
-        at_chunks, bt_chunks, wc_chunks = [], [], []
+        at_chunks: List[torch.Tensor] = []
+        bt_chunks: List[torch.Tensor] = []
+        wc_chunks: List[torch.Tensor] = []
         n_edges = a_t.shape[0]
         for st in range(0, n_edges, chunk_e):
             en = min(st + chunk_e, n_edges)
@@ -853,7 +890,7 @@ def _bilateral_polish_flat_surfaces(
                 del acc_c, nbr_avg
             del at_t, bt_t, w_col_t, sum_wc, has_c
 
-        final_cols = torch.clamp(torch.round(cols_t), 0, 255).cpu().numpy().astype(np.uint8)
+        final_cols = np.asarray(torch.clamp(torch.round(cols_t), 0, 255).cpu(), dtype=np.uint8)
         del cols_t
 
     if dev == "cuda":
@@ -872,7 +909,7 @@ def select_diverse_views(
         return list(valid_indices)
     # divide valid trajectory into max_views buckets and pick the sharpest frame per bucket
     buckets = np.array_split(np.array(valid_indices, dtype=int), max_views)
-    picked = []
+    picked: List[int] = []
     for b in buckets:
         if len(b) == 0:
             continue
@@ -884,18 +921,18 @@ def select_diverse_views(
 def _extract_outdoor_context_mesh(
     fuse_indices: List[int],
     idx_to_sub: Dict[int, int],
-    fused_depths: List[np.ndarray],
-    clean_masks: List[np.ndarray],
+    fused_depths: List[NDArray[Any]],
+    clean_masks: List[NDArray[Any]],
     frames: List[VideoFrame],
     poses: List[CameraPose],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     tsdf_depth_max: float,
     tsdf_voxel: float,
-    hero_verts: np.ndarray,
+    hero_verts: NDArray[Any],
     o3d_dev_str: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_cb: Optional[Callable[[], bool]] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]:
     """Builds a coarse, grounded context ring around the outdoor hero mesh.
 
     Uses a second, 4x coarser VoxelBlockGrid with a strict multi-view gate, then
@@ -921,7 +958,7 @@ def _extract_outdoor_context_mesh(
         return o3d.t.geometry.VoxelBlockGrid(
             attr_names=("tsdf", "weight", "color"),
             attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
-            attr_channels=((1), (1), (3)),
+            attr_channels=(o3c.SizeVector([1]), o3c.SizeVector([1]), o3c.SizeVector([3])),
             voxel_size=outer_voxel,
             block_resolution=8,
             block_count=outer_block_count,
@@ -939,7 +976,7 @@ def _extract_outdoor_context_mesh(
         else:
             raise
 
-    k_t = o3c.Tensor(intrinsics.astype(np.float64), device=dev)
+    k_t = _o3c_tensor(intrinsics.astype(np.float64), device=dev)
     err_count = 0
     for count_i, idx in enumerate(fuse_indices):
         if cancel_cb and cancel_cb():
@@ -952,15 +989,15 @@ def _extract_outdoor_context_mesh(
             continue
 
         depth_u16 = np.clip(np.round(depth * 1000.0), 0, 65535).astype(np.uint16)
-        depth_t = o3d.t.geometry.Image(o3c.Tensor(depth_u16, device=dev))
+        depth_t = o3d.t.geometry.Image(_o3c_tensor(depth_u16, device=dev))
         color_t = o3d.t.geometry.Image(
-            o3c.Tensor(np.ascontiguousarray(frames[idx].rgb), device=dev)
+            _o3c_tensor(np.ascontiguousarray(frames[idx].rgb), device=dev)
         )
 
         t_wc = np.eye(4, dtype=np.float64)
         t_wc[:3, :3] = poses[idx].r_wc
         t_wc[:3, 3] = poses[idx].t_wc
-        ext_t = o3c.Tensor(np.linalg.inv(t_wc), device=dev)
+        ext_t = _o3c_tensor(np.linalg.inv(t_wc), device=dev)
 
         try:
             coords = vbg_outer.compute_unique_block_coordinates(
@@ -1007,13 +1044,13 @@ def _extract_outdoor_context_mesh(
         hero_sample = hero_sample[sel]
     o_verts = np.asarray(mesh_o.vertices, dtype=np.float32)
     o_faces = np.asarray(mesh_o.triangles, dtype=np.int32)
-    tree = cKDTree(hero_sample)
+    tree = KDTree(hero_sample)
     tri_c = (o_verts[o_faces[:, 0]] + o_verts[o_faces[:, 1]] + o_verts[o_faces[:, 2]]) / 3.0
     d_hero, _ = tree.query(tri_c)
     keep = d_hero >= max(0.22, outer_voxel * 2.0)
     if not np.any(keep):
         return empty
-    mesh_o.remove_triangles_by_mask(~keep)
+    mesh_o.remove_triangles_by_mask(np.asarray(~keep, dtype=bool).tolist())
     mesh_o.remove_unreferenced_vertices()
     if len(mesh_o.triangles) < 100:
         return empty
@@ -1023,7 +1060,7 @@ def _extract_outdoor_context_mesh(
     cam_pts = np.array(
         [poses[i].t_wc for i in fuse_indices], dtype=np.float32
     )
-    tri_clusters, cluster_n_tris, _ = mesh_o.cluster_connected_triangles()
+    tri_clusters, _, _ = mesh_o.cluster_connected_triangles()
     tri_clusters = np.asarray(tri_clusters)
     v_np = np.asarray(mesh_o.vertices, dtype=np.float32)
     f_np = np.asarray(mesh_o.triangles, dtype=np.int32)
@@ -1049,7 +1086,7 @@ def _extract_outdoor_context_mesh(
 
     rm_mask = drop[tri_clusters]
     if np.any(rm_mask):
-        mesh_o.remove_triangles_by_mask(rm_mask)
+        mesh_o.remove_triangles_by_mask(rm_mask.tolist())
         mesh_o.remove_unreferenced_vertices()
     if len(mesh_o.triangles) < 100:
         return empty
@@ -1073,10 +1110,10 @@ def _extract_outdoor_context_mesh(
 
 def build_3d_scene(
     frames: List[VideoFrame],
-    depths: List[np.ndarray],
-    masks: List[np.ndarray],
+    depths: List[NDArray[Any]],
+    masks: List[NDArray[Any]],
     poses: List[CameraPose],
-    intrinsics: np.ndarray,
+    intrinsics: NDArray[Any],
     selected_indices: Optional[List[int]] = None,
     device: str = "cuda",
     point_stride: int = 2,
@@ -1125,7 +1162,7 @@ def build_3d_scene(
         progress_cb(0.77, "blending multi-view depth consensus on GPU...")
 
     t0_mv = time.perf_counter()
-    fused_depths, clean_masks = _refine_multiview_depths_gpu(
+    fused_depths, clean_masks = refine_multiview_depths_gpu(
         depths, masks, poses, intrinsics, fuse_indices, device=torch_dev, cancel_cb=cancel_cb, scene_type=scene_type
     )
     multiview_s = time.perf_counter() - t0_mv
@@ -1138,6 +1175,7 @@ def build_3d_scene(
 
     t0_tsdf = time.perf_counter()
     sample_pts = []
+    sample_pts: List[NDArray[Any]] = []
     uu_s, vv_s = np.meshgrid(np.arange(0, w, 16, dtype=np.float32), np.arange(0, h, 16, dtype=np.float32))
     for idx in fuse_indices[:: max(1, len(fuse_indices) // 12)]:
         sub_i = idx_to_sub[idx]
@@ -1200,7 +1238,7 @@ def build_3d_scene(
         vbg = o3d.t.geometry.VoxelBlockGrid(
             attr_names=("tsdf", "weight", "color"),
             attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
-            attr_channels=((1), (1), (3)),
+            attr_channels=(o3c.SizeVector([1]), o3c.SizeVector([1]), o3c.SizeVector([3])),
             voxel_size=tsdf_voxel,
             block_resolution=8,
             block_count=block_count,
@@ -1214,7 +1252,7 @@ def build_3d_scene(
             vbg = o3d.t.geometry.VoxelBlockGrid(
                 attr_names=("tsdf", "weight", "color"),
                 attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
-                attr_channels=((1), (1), (3)),
+                attr_channels=(o3c.SizeVector([1]), o3c.SizeVector([1]), o3c.SizeVector([3])),
                 voxel_size=tsdf_voxel,
                 block_resolution=8,
                 block_count=block_count,
@@ -1222,7 +1260,7 @@ def build_3d_scene(
             )
         else:
             raise e
-    k_t = o3c.Tensor(intrinsics.astype(np.float64), device=dev)
+    k_t = _o3c_tensor(intrinsics.astype(np.float64), device=dev)
     tsdf_err_count = 0
     max_active_blocks = 110000 if o3d_dev_str == "CUDA:0" else 180000
     block_cap_hit = False
@@ -1239,13 +1277,13 @@ def build_3d_scene(
 
         depth_u16 = np.clip(np.round(depth * 1000.0), 0, 65535).astype(np.uint16)
 
-        depth_t = o3d.t.geometry.Image(o3c.Tensor(depth_u16, device=dev))
-        color_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(frames[idx].rgb), device=dev))
+        depth_t = o3d.t.geometry.Image(_o3c_tensor(depth_u16, device=dev))
+        color_t = o3d.t.geometry.Image(_o3c_tensor(np.ascontiguousarray(frames[idx].rgb), device=dev))
 
         t_wc = np.eye(4, dtype=np.float64)
         t_wc[:3, :3] = poses[idx].r_wc
         t_wc[:3, 3] = poses[idx].t_wc
-        ext_t = o3c.Tensor(np.linalg.inv(t_wc), device=dev)
+        ext_t = _o3c_tensor(np.linalg.inv(t_wc), device=dev)
 
         try:
             coords = vbg.compute_unique_block_coordinates(
@@ -1257,8 +1295,9 @@ def build_3d_scene(
                     if not block_cap_hit:
                         print(f"[WARNING] TSDF active block cap ({max_active_blocks}) reached at view {idx}; updating existing blocks only")
                         block_cap_hit = True
-                    _, found_mask = vbg.hashmap().find(coords)
-                    coords = coords[found_mask]
+                    vbg_map: Any = vbg.hashmap()
+                    found_mask_t: Any = vbg_map.find(coords)[1]
+                    coords = coords[found_mask_t]
                 if coords.shape[0] > 0:
                     vbg.integrate(
                         coords,
@@ -1362,7 +1401,7 @@ def build_3d_scene(
             rm_mask = (cluster_n_tris[tri_clusters] < min_cluster) & (tri_clusters != max_c_id)
 
         if np.sum(~rm_mask) > 100:
-            mesh_o3d.remove_triangles_by_mask(rm_mask)
+            mesh_o3d.remove_triangles_by_mask(np.asarray(rm_mask, dtype=bool).tolist())
             mesh_o3d.remove_unreferenced_vertices()
 
     if len(mesh_o3d.vertices) > 100:
@@ -1430,17 +1469,17 @@ def build_3d_scene(
     if progress_cb:
         progress_cb(0.94, "projecting exposure-matched colors & orienting dollhouse faces...")
 
-    recolor_fuse_indices = fuse_indices
+    recolor_fuse_indices: List[int] = list(fuse_indices)
     recolor_depths = fused_depths
     recolor_masks = clean_masks
     if bake_texture and len(m_faces) >= 50 and len(fuse_indices) > 32:
-        pick = np.linspace(0, len(fuse_indices) - 1, 32, dtype=int)
-        recolor_fuse_indices = [fuse_indices[k] for k in pick]
+        pick = np.linspace(0, len(fuse_indices) - 1, 32, dtype=int).tolist()
+        recolor_fuse_indices = [int(fuse_indices[int(k)]) for k in pick]
         recolor_depths = [fused_depths[idx_to_sub[idx]] for idx in recolor_fuse_indices]
         recolor_masks = [clean_masks[idx_to_sub[idx]] for idx in recolor_fuse_indices]
 
     t0_recolor = time.perf_counter()
-    m_cols, vis_dirs_colmap, vis_weights = _recolor_and_orient_vertices_gpu(
+    m_cols, vis_dirs_colmap, _ = _recolor_and_orient_vertices_gpu(
         m_verts_raw,
         m_norms_raw,
         tsdf_cols,
@@ -1471,9 +1510,10 @@ def build_3d_scene(
             b_e = np.concatenate([v_e, u_e])
             cop_e = np.sum(mesh_norms[a_e] * mesh_norms[b_e], axis=1) > 0.80
             if np.any(cop_e):
-                ac_e = torch.from_numpy(a_e[cop_e]).long().to(torch_dev)
-                bc_e = torch.from_numpy(b_e[cop_e]).long().to(torch_dev)
-                v_dirs_t = torch.from_numpy(vis_dirs_world).float().to(torch_dev)
+                torch_la2: Any = torch.linalg
+                ac_e = torch.as_tensor(a_e[cop_e]).long().to(torch_dev)
+                bc_e = torch.as_tensor(b_e[cop_e]).long().to(torch_dev)
+                v_dirs_t = torch.as_tensor(vis_dirs_world).float().to(torch_dev)
                 ones_e = torch.ones((len(ac_e), 1), dtype=torch.float32, device=torch_dev)
 
                 for _ in range(2):
@@ -1483,9 +1523,9 @@ def build_3d_scene(
                     _chunked_index_add(cnt_d, 0, ac_e, ones_e)
                     has_d = (cnt_d[:, 0] > 0.5)
                     v_dirs_t[has_d] = 0.50 * v_dirs_t[has_d] + 0.50 * (acc_d[has_d] / cnt_d[has_d])
-                    mag_d = torch.norm(v_dirs_t, dim=-1, keepdim=True)
+                    mag_d = torch_la2.vector_norm(v_dirs_t, dim=-1, keepdim=True)
                     v_dirs_t = torch.where(mag_d > 1e-4, v_dirs_t / torch.clamp(mag_d, min=1e-6), v_dirs_t)
-                vis_dirs_world = v_dirs_t.cpu().numpy().astype(np.float32)
+                vis_dirs_world = np.asarray(v_dirs_t.cpu(), dtype=np.float32)
 
         v0 = mesh_vertices[m_faces[:, 0]]
         v1 = mesh_vertices[m_faces[:, 1]]
@@ -1546,19 +1586,19 @@ def build_3d_scene(
             )
 
         # Fast chunked recomputation of smooth vertex normals directly from wound faces
-        v0_t = torch.from_numpy(mesh_vertices[m_faces[:, 0]]).float().to(torch_dev)
-        v1_t = torch.from_numpy(mesh_vertices[m_faces[:, 1]]).float().to(torch_dev)
-        v2_t = torch.from_numpy(mesh_vertices[m_faces[:, 2]]).float().to(torch_dev)
+        v0_t = torch.as_tensor(mesh_vertices[m_faces[:, 0]]).float().to(torch_dev)
+        v1_t = torch.as_tensor(mesh_vertices[m_faces[:, 1]]).float().to(torch_dev)
+        v2_t = torch.as_tensor(mesh_vertices[m_faces[:, 2]]).float().to(torch_dev)
         fn_t = torch.cross(v1_t - v0_t, v2_t - v0_t, dim=-1)
 
         vn_acc = torch.zeros((len(mesh_vertices), 3), dtype=torch.float32, device=torch_dev)
-        f0_t = torch.from_numpy(m_faces[:, 0].astype(np.int64)).to(torch_dev)
-        f1_t = torch.from_numpy(m_faces[:, 1].astype(np.int64)).to(torch_dev)
-        f2_t = torch.from_numpy(m_faces[:, 2].astype(np.int64)).to(torch_dev)
+        f0_t = torch.as_tensor(m_faces[:, 0].astype(np.int64)).to(torch_dev)
+        f1_t = torch.as_tensor(m_faces[:, 1].astype(np.int64)).to(torch_dev)
+        f2_t = torch.as_tensor(m_faces[:, 2].astype(np.int64)).to(torch_dev)
         _chunked_index_add(vn_acc, 0, f0_t, fn_t)
         _chunked_index_add(vn_acc, 0, f1_t, fn_t)
         _chunked_index_add(vn_acc, 0, f2_t, fn_t)
-        mesh_norms = F.normalize(vn_acc, dim=-1).cpu().numpy().astype(np.float32)
+        mesh_norms = np.asarray(F.normalize(vn_acc, dim=-1).cpu(), dtype=np.float32)
         del v0_t, v1_t, v2_t, fn_t, vn_acc, f0_t, f1_t, f2_t
         if torch_dev == "cuda":
             torch.cuda.empty_cache()
@@ -1570,8 +1610,8 @@ def build_3d_scene(
     polish_and_floor_s = time.perf_counter() - t0_polish
 
     bake_texture_s = 0.0
-    mesh_uvs: Optional[np.ndarray] = None
-    mesh_texture: Optional[np.ndarray] = None
+    mesh_uvs: Optional[NDArray[Any]] = None
+    mesh_texture: Optional[NDArray[Any]] = None
     if bake_texture and len(m_faces) >= 50:
         if progress_cb:
             progress_cb(0.96, "unwrapping UVs & baking high-res texture atlas...")

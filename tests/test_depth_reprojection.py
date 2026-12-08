@@ -30,7 +30,7 @@ def test_depth_reprojection_translation():
     fuse_indices = [0, 1]
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    fused_depths, clean_masks = _refine_multiview_depths_gpu(
+    fused_depths, _ = _refine_multiview_depths_gpu(
         depths, masks, poses, intrinsics, fuse_indices, device=device
     )
 
@@ -40,5 +40,5 @@ def test_depth_reprojection_translation():
     # d1 = 3.0m, cam0 sees at 1.5m. Under old bug: 1.5 * (3.0 / 1.5) = 3.0m!
     # Specifically, fused depth for cam0 should be between 3.0m and 3.06m (linear blending of 3.0m and 3.05m)
     fused_d0 = fused_depths[0]
-    center_val = float(fused_d0[cy_int := int(cy), cx_int := int(cx)])
+    center_val = float(fused_d0[int(cy), int(cx)])
     assert 2.95 <= center_val <= 3.08, f"Fused depth {center_val:.3f}m is warped!"

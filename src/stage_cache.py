@@ -5,11 +5,11 @@ import json
 import logging
 import shutil
 import struct
-import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
 log = logging.getLogger(__name__)
 
@@ -119,7 +119,7 @@ class HighresFrameStore:
     def __len__(self) -> int:
         return self.shape[0]
 
-    def __getitem__(self, idx: int) -> np.ndarray:
+    def __getitem__(self, idx: int) -> NDArray[Any]:
         n, h, w, c = self.shape
         if idx < 0:
             idx += n
@@ -131,7 +131,7 @@ class HighresFrameStore:
             raw = f.read(frame_nbytes)
         return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, c)).copy()
 
-    def __array__(self, dtype=None):
+    def __array__(self, dtype: Any = None) -> NDArray[Any]:
         arr = np.fromfile(str(self.dat_path), dtype=np.uint8).reshape(self.shape)
         return arr.astype(dtype) if dtype is not None else arr
 
@@ -153,7 +153,7 @@ class StageCache:
     # ------------------------------------------------------------------
     # Stage 1
     # ------------------------------------------------------------------
-    def create_highres_memmap(self, s1_key: str, shape: Tuple[int, int, int, int]) -> np.memmap:
+    def create_highres_memmap(self, s1_key: str, shape: Tuple[int, int, int, int]) -> np.memmap[Any, Any]:
         """Allocate a writable uint8 memmap for high-res RGB frames."""
         self._ensure_root()
         s1_dir = self.root / s1_key
@@ -178,10 +178,10 @@ class StageCache:
     def save_stage1(
         self,
         s1_key: str,
-        work_rgb: np.ndarray,
-        indices: np.ndarray,
-        timestamps: np.ndarray,
-        sharpness: np.ndarray,
+        work_rgb: NDArray[Any],
+        indices: NDArray[Any],
+        timestamps: NDArray[Any],
+        sharpness: NDArray[Any],
         orig_w: int,
         orig_h: int,
         fps: float,
@@ -230,7 +230,7 @@ class StageCache:
         self,
         s2_key: str,
         ok: bool,
-        k_mat: np.ndarray,
+        k_mat: NDArray[Any],
         k1_cal: float,
         poses: Any,
         sparse_obs: Any,
@@ -256,26 +256,32 @@ class StageCache:
             p_valid[i] = bool(getattr(p, "valid", True))
 
         # Flatten sparse_obs (Dict[int, Tuple[uv, depths_or_xyz]] or List) without pickle
-        obs_items = list(sparse_obs.items()) if isinstance(sparse_obs, dict) else list(enumerate(sparse_obs or []))
+        obs_items: List[Tuple[Any, Any]] = (
+            list(cast(Dict[Any, Any], sparse_obs).items())
+            if isinstance(sparse_obs, dict)
+            else list(enumerate(cast(List[Any], sparse_obs) if sparse_obs is not None else cast(List[Any], [])))
+        )
         obs_keys = np.array([int(k) for k, _ in obs_items], dtype=np.int64)
         offsets = np.zeros(len(obs_items) + 1, dtype=np.int64)
-        all_uv: List[np.ndarray] = []
-        all_val: List[np.ndarray] = []
+        all_uv: List[NDArray[Any]] = []
+        all_val: List[NDArray[Any]] = []
         cur = 0
         for i, (_, obs) in enumerate(obs_items):
             if obs is not None and len(obs[0]) > 0:
-                uv, val = obs[0], obs[1]
-                all_uv.append(np.asarray(uv, dtype=np.float32))
-                all_val.append(np.asarray(val, dtype=np.float32))
-                cur += len(uv)
+                uv_arr = np.asarray(obs[0], dtype=np.float32)
+                val_arr = np.asarray(obs[1], dtype=np.float32)
+                all_uv.append(uv_arr)
+                all_val.append(val_arr)
+                cur += len(uv_arr)
             offsets[i + 1] = cur
 
         flat_uv = np.concatenate(all_uv, axis=0) if all_uv else np.zeros((0, 2), dtype=np.float32)
         flat_val = np.concatenate(all_val, axis=0) if all_val else np.zeros((0,), dtype=np.float32)
 
         if isinstance(sparse_points, dict):
-            pts_xyz = np.asarray(sparse_points.get("xyz", np.zeros((0, 3))), dtype=np.float32)
-            pts_rgb = np.asarray(sparse_points.get("rgb", np.zeros((0, 3))), dtype=np.uint8)
+            sp_dict = cast(Dict[str, Any], sparse_points)
+            pts_xyz = np.asarray(sp_dict.get("xyz", np.zeros((0, 3))), dtype=np.float32)
+            pts_rgb = np.asarray(sp_dict.get("rgb", np.zeros((0, 3))), dtype=np.uint8)
         elif sparse_points is not None:
             pts_xyz = np.asarray(sparse_points, dtype=np.float32)
             pts_rgb = np.zeros((0, 3), dtype=np.uint8)
@@ -332,7 +338,7 @@ class StageCache:
             offsets = npz["obs_offsets"]
             flat_uv = npz["obs_uv"]
             flat_val = npz["obs_val"]
-            sparse_obs: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+            sparse_obs: Dict[int, Tuple[NDArray[Any], NDArray[Any]]] = {}
             for i, k in enumerate(obs_keys):
                 s, e = int(offsets[i]), int(offsets[i + 1])
                 if e > s:
@@ -363,8 +369,8 @@ class StageCache:
     def save_stage3(
         self,
         s3_key: str,
-        depths: np.ndarray,
-        masks: np.ndarray,
+        depths: NDArray[Any],
+        masks: NDArray[Any],
         last_used_da3: bool,
     ) -> None:
         self._ensure_root()
@@ -395,9 +401,9 @@ class StageCache:
     def save_stage3_3dgs(
         self,
         s3_key: str,
-        dense_xyz: Optional[np.ndarray],
-        dense_rgb: Optional[np.ndarray],
-        view_depths: Optional[List[Tuple[np.ndarray, np.ndarray]]],
+        dense_xyz: Optional[NDArray[Any]],
+        dense_rgb: Optional[NDArray[Any]],
+        view_depths: Optional[List[Tuple[NDArray[Any], NDArray[Any]]]],
         vd_indices: Optional[List[int]] = None,
     ) -> None:
         self._ensure_root()
@@ -459,11 +465,11 @@ class StageCache:
 
 def export_colmap_sparse_txt(
     out_dir: Path,
-    k_mat: np.ndarray,
-    poses_cw: np.ndarray,
+    k_mat: NDArray[Any],
+    poses_cw: Sequence[Any] | NDArray[Any],
     img_w: int,
     img_h: int,
-    sparse_points: Optional[np.ndarray] = None,
+    sparse_points: Optional[Union[NDArray[Any], Dict[str, Any]]] = None,
 ) -> Path:
     """Write standard COLMAP sparse text files (cameras.txt, images.txt, points3D.txt) for external 3DGS tools."""
     sparse_dir = Path(out_dir) / "colmap_sparse"
@@ -478,32 +484,32 @@ def export_colmap_sparse_txt(
         encoding="utf-8",
     )
 
-    def _rotmat_to_qvec(R: np.ndarray) -> Tuple[float, float, float, float]:
+    def _rotmat_to_qvec(r_mat: NDArray[Any]) -> Tuple[float, float, float, float]:
         # Hamilton quaternion (qw, qx, qy, qz)
-        tr = float(np.trace(R))
+        tr = float(np.trace(r_mat))
         if tr > 0:
             s = 2.0 * np.sqrt(tr + 1.0)
             qw = 0.25 * s
-            qx = (R[2, 1] - R[1, 2]) / s
-            qy = (R[0, 2] - R[2, 0]) / s
-            qz = (R[1, 0] - R[0, 1]) / s
-        elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-            s = 2.0 * np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
-            qw = (R[2, 1] - R[1, 2]) / s
+            qx = (r_mat[2, 1] - r_mat[1, 2]) / s
+            qy = (r_mat[0, 2] - r_mat[2, 0]) / s
+            qz = (r_mat[1, 0] - r_mat[0, 1]) / s
+        elif r_mat[0, 0] > r_mat[1, 1] and r_mat[0, 0] > r_mat[2, 2]:
+            s = 2.0 * np.sqrt(1.0 + r_mat[0, 0] - r_mat[1, 1] - r_mat[2, 2])
+            qw = (r_mat[2, 1] - r_mat[1, 2]) / s
             qx = 0.25 * s
-            qy = (R[0, 1] + R[1, 0]) / s
-            qz = (R[0, 2] + R[2, 0]) / s
-        elif R[1, 1] > R[2, 2]:
-            s = 2.0 * np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
-            qw = (R[0, 2] - R[2, 0]) / s
-            qx = (R[0, 1] + R[1, 0]) / s
+            qy = (r_mat[0, 1] + r_mat[1, 0]) / s
+            qz = (r_mat[0, 2] + r_mat[2, 0]) / s
+        elif r_mat[1, 1] > r_mat[2, 2]:
+            s = 2.0 * np.sqrt(1.0 + r_mat[1, 1] - r_mat[0, 0] - r_mat[2, 2])
+            qw = (r_mat[0, 2] - r_mat[2, 0]) / s
+            qx = (r_mat[0, 1] + r_mat[1, 0]) / s
             qy = 0.25 * s
-            qz = (R[1, 2] + R[2, 1]) / s
+            qz = (r_mat[1, 2] + r_mat[2, 1]) / s
         else:
-            s = 2.0 * np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
-            qw = (R[1, 0] - R[0, 1]) / s
-            qx = (R[0, 2] + R[2, 0]) / s
-            qy = (R[1, 2] + R[2, 1]) / s
+            s = 2.0 * np.sqrt(1.0 + r_mat[2, 2] - r_mat[0, 0] - r_mat[1, 1])
+            qw = (r_mat[1, 0] - r_mat[0, 1]) / s
+            qx = (r_mat[0, 2] + r_mat[2, 0]) / s
+            qy = (r_mat[1, 2] + r_mat[2, 1]) / s
             qz = 0.25 * s
         return float(qw), float(qx), float(qy), float(qz)
 
@@ -514,12 +520,12 @@ def export_colmap_sparse_txt(
     ]
     for idx, p in enumerate(poses_cw):
         if hasattr(p, "r_wc") and hasattr(p, "t_wc"):
-            R = p.r_wc.T
-            t = -R @ p.t_wc
+            r_cw = p.r_wc.T
+            t = -r_cw @ p.t_wc
         else:
-            R = p[:3, :3]
+            r_cw = p[:3, :3]
             t = p[:3, 3]
-        qw, qx, qy, qz = _rotmat_to_qvec(R)
+        qw, qx, qy, qz = _rotmat_to_qvec(r_cw)
         img_lines.append(
             f"{idx + 1} {qw:.8f} {qx:.8f} {qy:.8f} {qz:.8f} {t[0]:.8f} {t[1]:.8f} {t[2]:.8f} 1 frame_{idx:05d}.png"
         )

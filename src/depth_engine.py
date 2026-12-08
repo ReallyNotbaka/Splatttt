@@ -59,12 +59,14 @@ def _import_da3_class() -> Any:
 
 
 def _load_da3_with_local_cache(da3_cls: Any, model_id: str) -> Any:
-    # try local HF snapshot first so cached runs skip online hub head requests
+    # try local HF snapshot first so cached runs skip online hub head requests.
+    # only cache misses may retry online; real load failures (cuda oom etc) have
+    # to propagate so the caller can still fall back to a smaller model.
     prev_off = os.environ.get("HF_HUB_OFFLINE")
     os.environ["HF_HUB_OFFLINE"] = "1"
     try:
         return da3_cls.from_pretrained(model_id)
-    except Exception:
+    except OSError:
         pass
     finally:
         if prev_off is None:

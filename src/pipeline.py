@@ -1,19 +1,20 @@
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional, cast
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import torch
 from src.depth_engine import DepthEngine
 from src.pose_tracker import (
     LAST_STAGE2_SPARSE_POINTS,
     CameraPose,
-    _fallback_simple_trajectory,
     align_selected_depths,
     estimate_sfm_poses,
+    fallback_simple_trajectory,
 )
 from src.presets import Preset
-from src.scene_builder import Scene3D, _refine_multiview_depths_gpu, build_3d_scene, select_diverse_views
+from src.scene_builder import Scene3D, build_3d_scene, refine_multiview_depths_gpu, select_diverse_views
 from src.video_ingest import VideoData, VideoFrame, extract_keyframes
 
 
@@ -82,16 +83,16 @@ class VideoTo3DPipeline:
         frames: list[VideoFrame],
         valid_idx: list[int],
         poses: list[CameraPose],
-        k_mat: np.ndarray,
+        k_mat: NDArray[Any],
         k1_cal: float,
-        xyz: np.ndarray,
+        xyz: NDArray[Any],
         edge_thresh: float,
         scene_type: str,
         target_device: str,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
-        sparse_obs: Optional[dict[int, tuple[np.ndarray, np.ndarray]]] = None,
-    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[dict[int, tuple[np.ndarray, np.ndarray]]]]:
+        sparse_obs: Optional[dict[int, tuple[NDArray[Any], NDArray[Any]]]] = None,
+    ) -> tuple[Optional[NDArray[Any]], Optional[NDArray[Any]], Optional[dict[int, tuple[NDArray[Any], NDArray[Any]]]]]:
         """Estimate SfM-aligned DA3 depths and dense multi-view init points without mutating Stage-2 poses."""
         if len(valid_idx) < 8 or len(xyz) < 16 or len(frames) == 0:
             return None, None, None
@@ -146,7 +147,7 @@ class VideoTo3DPipeline:
             if sc_f is None:
                 # Fallback: project the sparse SfM cloud, keeping the nearest
                 # point per pixel so occluded background points cannot skew scale.
-                p = poses[f_idx]
+                p: Any = poses[f_idx]
                 r_cw = np.asarray(p.r_wc, dtype=np.float64).T
                 t_cw = -r_cw @ np.asarray(p.t_wc, dtype=np.float64)
                 xyz_c = xyz_sfm @ r_cw.T + t_cw[None, :]
@@ -185,11 +186,15 @@ class VideoTo3DPipeline:
         ]
         aligned_m = [np.asarray(m, dtype=bool) for m in masks_all]
 
-        rgb_for_pts: dict[int, np.ndarray] = {}
+        rgb_for_pts: dict[int, NDArray[Any]] = {}
+        map1: Optional[NDArray[Any]] = None
+        map2: Optional[NDArray[Any]] = None
         if abs(k1_cal) > 1e-4:
             dist = np.array([k1_cal, 0.0, 0.0, 0.0], dtype=np.float64)
             k64 = np.asarray(k_mat, dtype=np.float64)
-            map1, map2 = cv2.initUndistortRectifyMap(k64, dist, None, k64, (w_d, h_d), cv2.CV_32FC1)
+            map1, map2 = cv2.initUndistortRectifyMap(
+                k64, dist, np.eye(3, dtype=np.float64), k64, (w_d, h_d), cv2.CV_32FC1
+            )
             for m_k in range(len(da3_idx)):
                 d_lin = cv2.remap(aligned_d[m_k], map1, map2, interpolation=cv2.INTER_LINEAR)
                 d_nn = cv2.remap(aligned_d[m_k], map1, map2, interpolation=cv2.INTER_NEAREST)
@@ -198,17 +203,17 @@ class VideoTo3DPipeline:
                     cv2.remap(aligned_m[m_k].astype(np.uint8), map1, map2, interpolation=cv2.INTER_NEAREST) > 0
                 )
 
-        sub_pick = np.linspace(0, len(da3_idx) - 1, min(32, len(da3_idx)), dtype=int).tolist()
-        sub_orig = [da3_idx[k] for k in sub_pick]
+        sub_pick: list[int] = np.linspace(0, len(da3_idx) - 1, min(32, len(da3_idx)), dtype=int).tolist()
+        sub_orig: list[int] = [int(da3_idx[k]) for k in sub_pick]
         for f_idx in sub_orig:
             rgb_src = frames[f_idx].rgb
-            if abs(k1_cal) > 1e-4:
+            if map1 is not None and map2 is not None:
                 rgb_src = cv2.remap(
                     rgb_src, map1, map2, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
                 )
             rgb_for_pts[f_idx] = rgb_src
 
-        fused_sub, clean_sub = _refine_multiview_depths_gpu(
+        fused_sub, clean_sub = refine_multiview_depths_gpu(
             [aligned_d[k] for k in sub_pick],
             [aligned_m[k] for k in sub_pick],
             poses,
@@ -221,8 +226,8 @@ class VideoTo3DPipeline:
         uu, vv = np.meshgrid(np.arange(w_d, dtype=np.float32), np.arange(h_d, dtype=np.float32))
         rx = (uu - cx) / max(fx, 1e-4)
         ry = (vv - cy) / max(fy, 1e-4)
-        pts_list: list[np.ndarray] = []
-        cols_list: list[np.ndarray] = []
+        pts_list: list[NDArray[Any]] = []
+        cols_list: list[NDArray[Any]] = []
         per_frame_cap = max(800, 65_000 // max(1, len(sub_orig)))
         is_outdoor = str(scene_type).lower() == "outdoor"
         cam_pts_valid = np.asarray([poses[i].t_wc for i in valid_idx], dtype=np.float32)
@@ -241,7 +246,7 @@ class VideoTo3DPipeline:
         for k_sub, f_idx in enumerate(sub_orig):
             dm = fused_sub[k_sub]
             mk = cv2.erode(clean_sub[k_sub].astype(np.uint8), erode_kern) > 0
-            p = poses[f_idx]
+            p: Any = poses[f_idx]
             r_wc = np.asarray(p.r_wc, dtype=np.float32)
             if is_outdoor:
                 rc_y = r_wc[1, 0] * rx + r_wc[1, 1] * ry + r_wc[1, 2]
@@ -265,7 +270,7 @@ class VideoTo3DPipeline:
             pts_list.append(((pts_c @ r_wc.T) + np.asarray(p.t_wc, dtype=np.float32)[None, :]).astype(np.float32))
             cols_list.append(rgb_for_pts[f_idx][ys_v, xs_v].astype(np.uint8))
 
-        view_depths: dict[int, tuple[np.ndarray, np.ndarray]] = {
+        view_depths: dict[int, tuple[NDArray[Any], NDArray[Any]]] = {
             f_idx: (aligned_d[m_k], aligned_m[m_k]) for m_k, f_idx in enumerate(da3_idx)
         }
         for k_sub, f_idx in enumerate(sub_orig):
@@ -309,7 +314,7 @@ class VideoTo3DPipeline:
         config: Optional[ReconstructionConfig] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
-        preview_cb: Optional[Callable[[np.ndarray], None]] = None,
+        preview_cb: Optional[Callable[[NDArray[np.uint8]], None]] = None,
     ) -> ReconstructionResult:
         cfg = config or ReconstructionConfig()
         target_device = cfg.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -334,18 +339,18 @@ class VideoTo3DPipeline:
         elif use_cache:
             highres_max_dim = 2048
 
+        from src.stage_cache import (
+            StageCache,
+            stage1_cache_key,
+            stage2_cache_key,
+            stage3_cache_key,
+            video_fingerprint,
+        )
+
         cache = None
         s1_key = ""
         video_data = None
         if use_cache:
-            from src.stage_cache import (
-                StageCache,
-                stage1_cache_key,
-                stage2_cache_key,
-                stage3_cache_key,
-                video_fingerprint,
-            )
-
             cache = StageCache(cfg.out_dir)
             vid_hash = video_fingerprint(video_path)
             s1_key = stage1_cache_key(
@@ -444,7 +449,7 @@ class VideoTo3DPipeline:
 
             if isinstance(s2_hit["sparse_points"], dict):
                 _pt.LAST_STAGE2_SPARSE_POINTS.clear()
-                _pt.LAST_STAGE2_SPARSE_POINTS.update(s2_hit["sparse_points"])
+                _pt.LAST_STAGE2_SPARSE_POINTS.update(cast(Dict[str, Any], s2_hit["sparse_points"]))
             if progress_cb:
                 progress_cb(0.56, "Stage 2: Loaded SfM poses from cache")
         else:
@@ -508,9 +513,9 @@ class VideoTo3DPipeline:
             rgb = LAST_STAGE2_SPARSE_POINTS.get("rgb", np.zeros((0, 3), dtype=np.uint8))
             gs_cfg = resolve_gsplat_preset(cfg.preset_name)
 
-            dense_xyz: Optional[np.ndarray] = None
-            dense_rgb: Optional[np.ndarray] = None
-            view_depths: Optional[dict[int, tuple[np.ndarray, np.ndarray]]] = None
+            dense_xyz: Optional[NDArray[Any]] = None
+            dense_rgb: Optional[NDArray[Any]] = None
+            view_depths: Optional[dict[int, tuple[NDArray[Any], NDArray[Any]]]] = None
             valid_idx = [i for i, p in enumerate(poses) if p.valid]
             if len(valid_idx) >= 8 and len(xyz) >= 16:
                 s3_gs_hit = None
@@ -717,7 +722,7 @@ class VideoTo3DPipeline:
                 cancel_cb=cancel_cb,
                 progress_range=(0.56, 0.68),
             )
-            k_mat, poses, aligned_depths = _fallback_simple_trajectory(video_data.frames, depths_all, masks_all)
+            k_mat, poses, aligned_depths = fallback_simple_trajectory(video_data.frames, depths_all, masks_all)
             aligned_masks = masks_all
             keep_indices = list(range(len(video_data.frames)))
 

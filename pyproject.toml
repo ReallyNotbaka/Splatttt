@@ -47,11 +47,15 @@ torch = [
 ]
 
 [tool.pyright]
-include = ["src", "main.py", "tests"]
+include = ["src", "scripts", "main.py", "tests"]
+stubPath = "typings"
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
+# lightglue is an optional git-only dep, so the local stub never has a source
+# package to pair with. everything else resolves normally.
+reportMissingModuleSource = "none"
 
 [[tool.pyright.executionEnvironments]]
 root = "tests"

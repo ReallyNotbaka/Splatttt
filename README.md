@@ -35,3 +35,11 @@ uv run python main.py --cli --demo --demo-duration 6.0 --preset "Balanced"
 ```powershell
 uv run pytest -q
 ```
+
+## type checking
+
+the whole codebase is checked in pyright/pylance strict mode. config lives in `pyproject.toml` and local stubs for untyped native libs live in `typings/`. every python file is included, so new code has to be typed to pass.
+
+```powershell
+uv run pyright
+```

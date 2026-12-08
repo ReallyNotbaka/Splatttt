@@ -1,3 +1,4 @@
+from typing import List
 import numpy as np
 from src.scene_builder import _fill_floor_grid_holes
 
@@ -5,7 +6,7 @@ from src.scene_builder import _fill_floor_grid_holes
 def test_fill_floor_grid_holes_no_false_exterior_extension():
     # Construct a synthetic floor mesh
     # A 2m x 2m room with vertices at y=0, with an enclosed 40cm hole in the middle
-    grid_coords = []
+    grid_coords: List[List[float]] = []
     cell = 0.025
     for x in np.arange(-1.0, 1.0, cell):
         for z in np.arange(-1.0, 1.0, cell):
@@ -25,7 +26,7 @@ def test_fill_floor_grid_holes_no_false_exterior_extension():
     faces[:, 1] = faces[:, 0] + 1
     faces[:, 2] = faces[:, 0] + 2
 
-    new_v, new_f, new_c, new_n = _fill_floor_grid_holes(verts, faces, cols, norms)
+    new_v, _, _, _ = _fill_floor_grid_holes(verts, faces, cols, norms)
 
     # Should have patched the enclosed hole
     assert len(new_v) > len(verts), "Enclosed hole was not patched!"

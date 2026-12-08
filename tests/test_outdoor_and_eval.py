@@ -1,6 +1,5 @@
 from pathlib import Path
 import numpy as np
-import pytest
 import torch
 
 from src.eval_gt import evaluate_against_gt
@@ -70,7 +69,7 @@ def test_outdoor_depth_reprojection_far_range():
     fuse_indices = [0, 1]
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    fused_depths, clean_masks = _refine_multiview_depths_gpu(
+    fused_depths, _ = _refine_multiview_depths_gpu(
         depths, masks, poses, intrinsics, fuse_indices, device=device, scene_type="outdoor"
     )
 

@@ -1,5 +1,7 @@
+from pathlib import Path
+from typing import Any, List, Optional
 import numpy as np
-import pytest
+from numpy.typing import NDArray
 import trimesh
 
 from src.pipeline import (
@@ -13,7 +15,7 @@ from src.texture_baker import bake_highres_uv_texture
 from src.video_ingest import VideoData, VideoFrame
 
 
-def _sample_uv(tex_rgb: np.ndarray, uv: np.ndarray) -> np.ndarray:
+def _sample_uv(tex_rgb: NDArray[Any], uv: NDArray[Any]) -> NDArray[Any]:
     """OpenGL UV -> texel colour, row = (1 - v) * (S - 1)."""
     size = tex_rgb.shape[0]
     col = int(np.clip(round(float(uv[0]) * (size - 1)), 0, size - 1))
@@ -31,16 +33,16 @@ def _two_tone_scene():
         [xx.ravel(), yy.ravel(), np.full(xx.size, 2.0, dtype=np.float32)], axis=-1
     ).astype(np.float32)
 
-    faces = []
+    faces_list: List[List[int]] = []
     for r in range(res - 1):
         for c in range(res - 1):
             i0 = r * res + c
             i1 = i0 + 1
             i2 = i0 + res
             i3 = i2 + 1
-            faces.append([i0, i1, i3])
-            faces.append([i0, i3, i2])
-    faces = np.asarray(faces, dtype=np.int32)
+            faces_list.append([i0, i1, i3])
+            faces_list.append([i0, i3, i2])
+    faces = np.asarray(faces_list, dtype=np.int32)
 
     norms = np.tile(np.array([[0.0, 0.0, -1.0]], dtype=np.float32), (len(verts), 1))
     cols = np.full((len(verts), 3), 128, dtype=np.uint8)
@@ -68,7 +70,7 @@ def _two_tone_scene():
 def test_uv_orientation_and_color_accuracy():
     verts, faces, norms, cols, (frames, depths, masks, poses, intrinsics) = _two_tone_scene()
 
-    v_uv, f_uv, n_uv, c_uv, uvs_gl, tex_rgb = bake_highres_uv_texture(
+    v_uv, f_uv, _, _, uvs_gl, tex_rgb = bake_highres_uv_texture(
         verts,
         faces,
         norms,
@@ -90,8 +92,8 @@ def test_uv_orientation_and_color_accuracy():
     assert tex_rgb.dtype == np.uint8
     assert len(f_uv) > 0 and f_uv.max() < len(v_uv)
 
-    top_samples = []
-    bottom_samples = []
+    top_samples: List[NDArray[Any]] = []
+    bottom_samples: List[NDArray[Any]] = []
     for pos, uv in zip(v_uv, uvs_gl):
         if abs(float(pos[0])) > 0.85 or abs(float(pos[1])) > 0.85:
             continue
@@ -108,7 +110,7 @@ def test_uv_orientation_and_color_accuracy():
         assert colour[2] > 180 and colour[0] < 60, f"bottom not blue: {colour}"
 
 
-def _tiny_scene(uvs, texture):
+def _tiny_scene(uvs: Optional[NDArray[Any]], texture: Optional[NDArray[Any]]) -> Scene3D:
     verts = np.array(
         [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
         dtype=np.float32,
@@ -132,7 +134,7 @@ def _tiny_scene(uvs, texture):
     )
 
 
-def test_textured_glb_round_trip(tmp_path):
+def test_textured_glb_round_trip(tmp_path: Path) -> None:
     texture = np.zeros((32, 32, 3), dtype=np.uint8)
     texture[:16] = np.array([255, 40, 40], dtype=np.uint8)
     texture[16:] = np.array([40, 40, 255], dtype=np.uint8)
@@ -146,17 +148,22 @@ def test_textured_glb_round_trip(tmp_path):
         assert len(loaded.geometry) > 0
         loaded = next(iter(loaded.geometry.values()))
 
-    assert loaded.visual.uv is not None
-    assert len(loaded.visual.uv) == len(loaded.vertices)
-    mat = loaded.visual.material
+    assert isinstance(loaded, trimesh.Trimesh)
+    vis = getattr(loaded, "visual", None)
+    assert vis is not None
+    uv_arr = getattr(vis, "uv", None)
+    assert uv_arr is not None
+    assert len(uv_arr) == len(loaded.vertices)
+    mat = getattr(vis, "material", None)
     assert mat is not None
     img = getattr(mat, "baseColorTexture", None) or getattr(mat, "image", None)
     assert img is not None
 
 
-def test_cache_round_trip_preserves_uv_texture(tmp_path):
+def test_cache_round_trip_preserves_uv_texture(tmp_path: Path) -> None:
     uvs = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
-    texture = np.random.default_rng(0).integers(
+    rng_any: Any = np.random.default_rng(0)
+    texture = rng_any.integers(
         0, 256, size=(16, 16, 3), dtype=np.uint8
     )
     scene = _tiny_scene(uvs, texture)
@@ -190,7 +197,7 @@ def test_cache_round_trip_preserves_uv_texture(tmp_path):
     assert np.array_equal(loaded.scene.mesh_texture, texture)
 
 
-def test_cache_round_trip_without_texture(tmp_path):
+def test_cache_round_trip_without_texture(tmp_path: Path) -> None:
     scene = _tiny_scene(None, None)
     frames = [
         VideoFrame(
@@ -232,16 +239,16 @@ def _flat_grid(
     verts = np.stack(
         [xx.ravel(), yy.ravel(), np.full(xx.size, z, dtype=np.float32)], axis=-1
     ).astype(np.float32)
-    faces = []
+    faces_list: List[List[int]] = []
     for r in range(n - 1):
         for c in range(n - 1):
             i0 = r * n + c
-            faces.append([i0, i0 + 1, i0 + n + 1])
-            faces.append([i0, i0 + n + 1, i0 + n])
-    return verts, np.asarray(faces, dtype=np.int32)
+            faces_list.append([i0, i0 + 1, i0 + n + 1])
+            faces_list.append([i0, i0 + n + 1, i0 + n])
+    return verts, np.asarray(faces_list, dtype=np.int32)
 
 
-def _uv_area_density(v: np.ndarray, f: np.ndarray, uv: np.ndarray) -> float:
+def _uv_area_density(v: NDArray[Any], f: NDArray[Any], uv: NDArray[Any]) -> float:
     """Sum(UV area) / Sum(3D area) for the given faces."""
     V = v[f]
     U = uv[f]
@@ -373,14 +380,14 @@ def test_build_sift_anchor_pairs():
     assert len(pairs_24) == 276
 
 
-def test_pyav_decode_targets_accepts_single_target(tmp_path):
+def test_pyav_decode_targets_accepts_single_target(tmp_path: Path) -> None:
     import cv2
 
     from src.video_ingest import _pyav_decode_targets
 
     video = tmp_path / "single.avi"
     writer = cv2.VideoWriter(
-        str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (64, 36)
+        str(video), cv2.VideoWriter.fourcc(*"MJPG"), 10.0, (64, 36)
     )
     for i in range(6):
         writer.write(np.full((36, 64, 3), i * 40, dtype=np.uint8))
@@ -399,18 +406,18 @@ def test_decimate_mesh_fast_simplification_cleanup():
     xx, yy = np.meshgrid(xs, ys)
     verts = np.stack([xx.ravel(), yy.ravel(), np.zeros(xx.size, dtype=np.float32)], axis=-1)
 
-    faces = []
+    faces_list: List[List[int]] = []
     for r in range(res - 1):
         for c in range(res - 1):
             i0 = r * res + c
             i1 = i0 + 1
             i2 = i0 + res
             i3 = i2 + 1
-            faces.append([i0, i1, i3])
-            faces.append([i0, i3, i2])
+            faces_list.append([i0, i1, i3])
+            faces_list.append([i0, i3, i2])
     # Add an explicit degenerate triangle [0, 0, 1]
-    faces.append([0, 0, 1])
-    faces = np.asarray(faces, dtype=np.int32)
+    faces_list.append([0, 0, 1])
+    faces = np.asarray(faces_list, dtype=np.int32)
     cols = np.full((len(verts), 3), 128, dtype=np.uint8)
 
     v_dec, f_dec, n_dec, c_dec = _decimate_mesh(verts, faces, cols, target_tris=200)
@@ -462,7 +469,7 @@ def test_align_selected_depths_interpolates_unanchored_scales():
         4: (uv_pts, np.full(len(uv_pts), 1.0, dtype=np.float32)),
     }
 
-    final_depths, final_masks, keep_idx = align_selected_depths(
+    final_depths, _, _ = align_selected_depths(
         frames=frames,
         selected_indices=[0, 1, 2, 3, 4],
         depths_sub=depths,
@@ -516,6 +523,7 @@ def test_texture_baker_refreshes_vertex_colors_and_fills_gutter():
         assert colour[2] > 180 and colour[0] < 70, f"c_uv bottom not blue: {colour}"
 
     # Gutter: non-black texels must extend outside the geometric UV island bbox.
+    assert tex_rgb is not None and uvs_gl is not None
     size = tex_rgb.shape[0]
     nb = tex_rgb.any(axis=-1)
     ys, xs = np.nonzero(nb)

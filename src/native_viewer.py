@@ -545,7 +545,16 @@ class SplatViewportWidget(QWidget):
             t0 = time.perf_counter()
             c2w = self.camera.get_c2w()
             k_mat = self.camera.get_intrinsics(rw, rh)
-            rgba = render_view(self._splat_scene, c2w=c2w, K=k_mat, width=rw, height=rh, rgba=True)
+            rgba = render_view(
+                self._splat_scene,
+                c2w=c2w,
+                K=k_mat,
+                width=rw,
+                height=rh,
+                rgba=True,
+                radius_clip=1.5 if scale < 0.99 else 0.0,
+                near_fade=(scale >= 0.99),
+            )
             self._last_render_ms = (time.perf_counter() - t0) * 1000.0
             if scale < 0.99:
                 if self._last_render_ms > 38.0:

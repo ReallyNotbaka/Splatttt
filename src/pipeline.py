@@ -76,6 +76,14 @@ class ReconstructionResult:
 class VideoTo3DPipeline:
     def __init__(self, device: Optional[str] = None):
         target = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            try:
+                torch.backends.cuda.enable_flash_sdp(True)
+                torch.backends.cuda.enable_mem_efficient_sdp(True)
+            except Exception:
+                pass
         self.depth_engine = DepthEngine(device=target)
 
     def _build_3dgs_depth_priors(
@@ -98,10 +106,11 @@ class VideoTo3DPipeline:
             return None, None, None
 
         is_outdoor = str(scene_type).lower() == "outdoor"
+        max_da3_views = 32 if is_outdoor else 48
         da3_idx = list(valid_idx)
-        if len(valid_idx) > 48:
+        if len(valid_idx) > max_da3_views:
             try:
-                da3_idx = select_diverse_views(frames, poses, valid_idx, max_views=48)
+                da3_idx = select_diverse_views(frames, poses, valid_idx, max_views=max_da3_views)
             except Exception:
                 da3_idx = list(valid_idx)
 
@@ -431,11 +440,15 @@ class VideoTo3DPipeline:
 
         # Stage 2: SfM & Chained 3D-PnP Pose Estimation (0.28 -> 0.56)
         _check_cancel()
+        eff_max_anchors = int(cfg.max_anchors)
+        if eff_max_anchors <= 0 and recon_mode_norm == "3dgs" and len(video_data.frames) >= 2:
+            dur_s = max(1.0, float(video_data.frames[-1].timestamp - video_data.frames[0].timestamp))
+            eff_max_anchors = int(np.clip(round(dur_s * 0.60), 72, 88))
         sfm_features = str(getattr(cfg, "sfm_features", "auto"))
         s2_hit = None
         s2_key = ""
         if cache is not None:
-            s2_key = stage2_cache_key(s1_key, cfg.max_anchors, sfm_features)
+            s2_key = stage2_cache_key(s1_key, eff_max_anchors, sfm_features)
             s2_hit = cache.load_stage2(s2_key)
 
         if s2_hit is not None:
@@ -456,7 +469,7 @@ class VideoTo3DPipeline:
             ok, k_mat, k1_cal, poses, sparse_obs, _, anchor_valid_indices = estimate_sfm_poses(
                 frames=video_data.frames,
                 device=target_device,
-                max_anchors=cfg.max_anchors,
+                max_anchors=eff_max_anchors,
                 feature_backend=sfm_features,
                 progress_cb=progress_cb,
                 cancel_cb=cancel_cb,
@@ -516,7 +529,23 @@ class VideoTo3DPipeline:
             dense_xyz: Optional[NDArray[Any]] = None
             dense_rgb: Optional[NDArray[Any]] = None
             view_depths: Optional[dict[int, tuple[NDArray[Any], NDArray[Any]]]] = None
-            valid_idx = [i for i, p in enumerate(poses) if p.valid]
+            if len(anchor_valid_indices) >= 24:
+                anc_set = set(anchor_valid_indices)
+                gs_poses = [
+                    p
+                    if (idx in anc_set and p.valid)
+                    else CameraPose(
+                        r_wc=p.r_wc,
+                        t_wc=p.t_wc,
+                        scale=p.scale,
+                        shift=p.shift,
+                        valid=False,
+                    )
+                    for idx, p in enumerate(poses)
+                ]
+            else:
+                gs_poses = poses
+            valid_idx = [i for i, p in enumerate(gs_poses) if p.valid]
             if len(valid_idx) >= 8 and len(xyz) >= 16:
                 s3_gs_hit = None
                 s3_gs_key = ""
@@ -538,7 +567,7 @@ class VideoTo3DPipeline:
                     dense_xyz, dense_rgb, view_depths = self._build_3dgs_depth_priors(
                         frames=video_data.frames,
                         valid_idx=valid_idx,
-                        poses=poses,
+                        poses=gs_poses,
                         k_mat=k_mat,
                         k1_cal=k1_cal,
                         xyz=xyz,
@@ -574,7 +603,7 @@ class VideoTo3DPipeline:
             views = load_training_views_pyav(
                 video_path=video_data.path,
                 frames=video_data.frames,
-                poses=poses,
+                poses=gs_poses,
                 k_mat=k_mat,
                 k1_cal=k1_cal,
                 max_dim=eff_max_dim,
@@ -592,7 +621,7 @@ class VideoTo3DPipeline:
                 views=views,
                 xyz=xyz,
                 rgb=rgb,
-                poses=poses,
+                poses=gs_poses,
                 steps=eff_steps,
                 warmup_steps=gs_cfg.warmup_steps,
                 mid_res_steps=gs_cfg.mid_res_steps,

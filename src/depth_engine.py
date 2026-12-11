@@ -237,18 +237,22 @@ class DepthEngine:
             n = len(frames)
             target_med_z = 4.5 if is_outdoor else 2.6
             is_da3_large = self._da3_model_id == "depth-anything/DA3-LARGE-1.1"
-            da3_res = 644 if is_da3_large else 504
+            da3_res = 560 if is_da3_large else 504
             win_size = min(4 if is_da3_large else 8, n)
-            # avoid WDDM PCIe thrashing when desktop apps hold part of a 6GB card
+            # free_gb is measured AFTER DA3 weights are on GPU; win_size=4 is optimal for DA3-LARGE quadratic attention
             if is_da3_large and self._is_cuda:
                 try:
                     free_b, _ = torch.cuda.mem_get_info(self.device)
                     free_gb = float(free_b) / (1024.0**3)
-                    if free_gb < 3.2:
+                    if free_gb < 1.8:
                         da3_res = 504
                         win_size = min(3, n)
-                    elif free_gb < 4.0:
-                        da3_res = 560
+                    elif free_gb < 2.3:
+                        da3_res = 504
+                        win_size = min(4, n)
+                    elif free_gb >= 3.8:
+                        da3_res = 644
+                        win_size = min(4, n)
                 except Exception:
                     pass
             win_stride = max(1, win_size - 1)
@@ -314,7 +318,7 @@ class DepthEngine:
                 except torch.cuda.OutOfMemoryError:
                     if self._is_cuda:
                         torch.cuda.empty_cache()
-                    if is_da3_large and da3_res > 504:
+                    if is_da3_large and (da3_res > 504 or len(imgs) > 3):
                         da3_res = 504
                         imgs = imgs[: min(3, len(imgs))]
                         exts = exts[: len(imgs)]
@@ -403,15 +407,12 @@ class DepthEngine:
                     cnt_acc[k] += 1
 
                 del pred
-                # keep per-window empty_cache on DA3-LARGE so 6GB WDDM doesnt spill over PCIe
-                if self._is_cuda and is_da3_large:
-                    torch.cuda.empty_cache()
 
                 if progress_cb:
                     p0, p1 = progress_range
                     progress_cb(
                         p0 + (p1 - p0) * ((w_i + 1) / len(win_starts)),
-                        f"DA3-BASE ({da3_res}px) multi-view depth... (window {w_i + 1}/{len(win_starts)})",
+                        f"{'DA3-LARGE' if is_da3_large else 'DA3-BASE'} ({da3_res}px) multi-view depth... (window {w_i + 1}/{len(win_starts)})",
                     )
 
             if self._is_cuda:
@@ -522,8 +523,8 @@ class DepthEngine:
             gy = cv2.Sobel(raw_depth, cv2.CV_32F, 0, 1, ksize=3)
             grad = np.hypot(gx, gy) / np.maximum(raw_depth, 0.4)
 
-            dz_dx = np.gradient(raw_depth, axis=1)
-            dz_dy = np.gradient(raw_depth, axis=0)
+            dz_dx = gx * 0.125
+            dz_dy = gy * 0.125
             nx = -dz_dx * fx_eff
             ny = -dz_dy * fy_eff
             nz = -raw_depth

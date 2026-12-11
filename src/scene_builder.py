@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import time
@@ -119,6 +120,32 @@ def build_frustum_lines(
     ]
     lines = np.array(edges, dtype=np.int64).ravel()
     return world_pts, lines
+
+
+_BILATERAL_5X5_OFFSETS = tuple(
+    (dy, dx, math.exp(-(dx * dx + dy * dy) / (2.0 * 2.0 * 2.0)))
+    for dy in range(-2, 3)
+    for dx in range(-2, 3)
+    if (dx * dx + dy * dy) <= 4
+)
+
+
+def _bilateral_filter_depth_5x5_torch(
+    d: torch.Tensor, sigma_c: float = 0.05
+) -> torch.Tensor:
+    """Exact 13-tap circular d=5 bilateral filter on GPU (matches cv2.bilateralFilter)."""
+    h, w = int(d.shape[0]), int(d.shape[1])
+    pad = F.pad(d.unsqueeze(0).unsqueeze(0), (2, 2, 2, 2), mode="replicate")[0, 0]
+    inv_2c2 = -0.5 / (sigma_c * sigma_c)
+    num = torch.zeros_like(d)
+    den = torch.zeros_like(d)
+    for dy, dx, ws in _BILATERAL_5X5_OFFSETS:
+        patch = pad[2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
+        diff = patch - d
+        w_tot = ws * torch.exp((diff * diff) * inv_2c2)
+        num.add_(patch * w_tot)
+        den.add_(w_tot)
+    return num / den.clamp(min=1e-6)
 
 
 def refine_multiview_depths_gpu(
@@ -313,16 +340,23 @@ def refine_multiview_depths_gpu(
             else:
                 mv_ok_t = torch.ones((h, w), dtype=torch.bool, device=dev)
 
-            packed_out = np.asarray(
-                torch.stack([d_fused, mv_ok_t.to(torch.float32)], dim=0).cpu(),
-                dtype=np.float32,
-            )
-            d_fused_np = np.ascontiguousarray(packed_out[0], dtype=np.float32)
-            mv_ok = packed_out[1] > 0.5
-            raw_fused_list.append((i, d_fused_np))
-
             out_k = idx_to_sub[i] if is_sub else i
-            clean_masks[out_k] = _get_m(i) & mv_ok
+            if dev == "cuda":
+                d_filt = _bilateral_filter_depth_5x5_torch(d_fused, sigma_c=0.05)
+                packed_out = np.asarray(
+                    torch.stack([d_filt, mv_ok_t.to(torch.float32)], dim=0).cpu(),
+                    dtype=np.float32,
+                )
+                fused_depths[out_k] = np.ascontiguousarray(packed_out[0], dtype=np.float32)
+                clean_masks[out_k] = _get_m(i) & (packed_out[1] > 0.5)
+            else:
+                packed_out = np.asarray(
+                    torch.stack([d_fused, mv_ok_t.to(torch.float32)], dim=0).cpu(),
+                    dtype=np.float32,
+                )
+                d_fused_np = np.ascontiguousarray(packed_out[0], dtype=np.float32)
+                raw_fused_list.append((i, d_fused_np))
+                clean_masks[out_k] = _get_m(i) & (packed_out[1] > 0.5)
 
     gpu_depths.clear()
     gpu_masks.clear()
@@ -787,8 +821,7 @@ def _bilateral_polish_flat_surfaces(
                     n_src = normals[s_c]
                     n_dst = normals[d_c]
                     cos_ang = torch.clamp((n_src * n_dst).sum(dim=-1), -1.0, 1.0)
-                    ang = torch.acos(cos_ang)
-                    w_r = torch.exp(-(ang ** 2) / (2.0 * sigma_r ** 2))
+                    w_r = torch.exp(-(1.0 - cos_ang) / (sigma_r * sigma_r))
                     w_tot = areas[d_c].squeeze(-1) * w_s[st:en] * w_r
                     acc_n.index_add_(0, s_c, n_dst * w_tot.unsqueeze(-1))
                 normals = acc_n / torch.clamp(torch_la.vector_norm(acc_n, dim=-1, keepdim=True), min=1e-8)
@@ -947,6 +980,7 @@ def _extract_outdoor_context_mesh(
     )
     if len(fuse_indices) == 0 or len(hero_verts) == 0:
         return empty
+    ctx_indices = fuse_indices[::2] if len(fuse_indices) > 64 else fuse_indices
 
     outer_depth_max = float(np.clip(tsdf_depth_max * 2.1, 16.0, 26.0))
     outer_voxel = float(np.clip(tsdf_voxel * 4.0, 0.08, 0.14))
@@ -978,7 +1012,7 @@ def _extract_outdoor_context_mesh(
 
     k_t = _o3c_tensor(intrinsics.astype(np.float64), device=dev)
     err_count = 0
-    for count_i, idx in enumerate(fuse_indices):
+    for count_i, idx in enumerate(ctx_indices):
         if cancel_cb and cancel_cb():
             raise RuntimeError("build cancelled by user")
 
@@ -1015,13 +1049,13 @@ def _extract_outdoor_context_mesh(
             if err_count <= 3:
                 print(f"[WARNING] coarse context integrate error on view {idx}: {e}")
 
-        if progress_cb and (count_i % 8 == 0 or count_i == len(fuse_indices) - 1):
+        if progress_cb and (count_i % 8 == 0 or count_i == len(ctx_indices) - 1):
             progress_cb(
                 0.925,
-                f"fusing coarse surrounding context ({count_i + 1}/{len(fuse_indices)})",
+                f"fusing coarse surrounding context ({count_i + 1}/{len(ctx_indices)})",
             )
 
-    w_outer = 2.4 if len(fuse_indices) >= 60 else 1.6
+    w_outer = 1.6 if len(ctx_indices) >= 30 else 1.2
     mesh_o = vbg_outer.extract_triangle_mesh(weight_threshold=w_outer).to_legacy()
     del vbg_outer, k_t
     if o3d_dev_str == "CUDA:0":
@@ -1046,7 +1080,7 @@ def _extract_outdoor_context_mesh(
     o_faces = np.asarray(mesh_o.triangles, dtype=np.int32)
     tree = KDTree(hero_sample)
     tri_c = (o_verts[o_faces[:, 0]] + o_verts[o_faces[:, 1]] + o_verts[o_faces[:, 2]]) / 3.0
-    d_hero, _ = tree.query(tri_c)
+    d_hero, _ = tree.query(tri_c, workers=-1)
     keep = d_hero >= max(0.22, outer_voxel * 2.0)
     if not np.any(keep):
         return empty
@@ -1425,6 +1459,7 @@ def build_3d_scene(
 
     # --- Tier 2: coarse outdoor context ring (outdoor only) -----------------
     outer_context_tris = 0
+    outer_context_s = 0.0
     hero_face_count: Optional[int] = None
     if (
         scene_type == "outdoor"
@@ -1435,6 +1470,7 @@ def build_3d_scene(
             progress_cb(0.925, "fusing coarse surrounding context...")
         if cancel_cb and cancel_cb():
             raise RuntimeError("build cancelled by user")
+        t0_ctx = time.perf_counter()
         try:
             o_v, o_f, o_n, o_c = _extract_outdoor_context_mesh(
                 fuse_indices=fuse_indices,
@@ -1465,6 +1501,7 @@ def build_3d_scene(
             print(f"[WARNING] coarse outdoor context extraction failed ({e})")
             hero_face_count = None
             outer_context_tris = 0
+        outer_context_s = time.perf_counter() - t0_ctx
 
     if progress_cb:
         progress_cb(0.94, "projecting exposure-matched colors & orienting dollhouse faces...")
@@ -1696,6 +1733,7 @@ def build_3d_scene(
         "recolor_s": recolor_s,
         "polish_and_floor_s": polish_and_floor_s,
         "bake_texture_s": bake_texture_s,
+        "outer_context_s": outer_context_s,
         "outer_context_tris": int(outer_context_tris),
         "point_sample_s": point_sample_s,
         "stage4_total_s": stage4_total_s,

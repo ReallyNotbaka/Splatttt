@@ -412,7 +412,7 @@ def _iter_keyframes_nvdec(
         end_sec = stream_start + (end_frame / fps)
         win_sec = max(0.1, end_sec - start_sec)
         # pace converted frames to ~max_candidates so we skip bgr conversion on dense GOPs
-        min_step_sec = win_sec / float(max(1, int(max_candidates * 1.15)))
+        min_step_sec = win_sec / float(max(1, int(max_candidates * 2.0)))
 
         if start_frame > 0:
             container.seek(
@@ -771,7 +771,7 @@ def extract_keyframes(
         }
         try:
             pending: deque[Any] = deque()
-            with ThreadPoolExecutor(max_workers=1) as proc_pool:
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as proc_pool:
                 use_fast_kf = scan_stride >= 4 and len(nvdec_targets) >= 16
                 stream_iter = (
                     _iter_keyframes_nvdec(
@@ -791,7 +791,7 @@ def extract_keyframes(
                         continue
                     ts_pts = nv_pts_sec.get(f_idx)
                     pending.append(proc_pool.submit(_build_candidate, f_idx, bgr, ts_pts))
-                    if len(pending) >= 3:
+                    if len(pending) >= 6:
                         candidates.append(pending.popleft().result())
                     if progress_cb and nv_i % 8 == 0:
                         frac = min(0.99, (nv_i + 1) / max(1, len(nvdec_targets)))
@@ -803,7 +803,7 @@ def extract_keyframes(
                     candidates.append(pending.popleft().result())
             n_decoded = len(candidates) - n_before
             # if keyframe-only scan was too sparse (huge GOPs), fall back cleanly to uniform grid
-            min_kf_ok = max(max_frames, int(0.65 * len(nvdec_targets))) if use_fast_kf else max(2, int(0.95 * len(nvdec_targets)))
+            min_kf_ok = max(max_frames, int(0.45 * len(nvdec_targets))) if use_fast_kf else max(2, int(0.95 * len(nvdec_targets)))
             if use_fast_kf and (not nv_stats["completed"] or n_decoded < min_kf_ok):
                 del candidates[n_before:]
                 nv_stats["completed"] = False
@@ -811,7 +811,7 @@ def extract_keyframes(
                 nv_stats["decoded_frames"] = 0
                 nv_stats["decode_s"] = 0.0
                 nv_pts_sec.clear()
-                with ThreadPoolExecutor(max_workers=1) as proc_pool:
+                with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as proc_pool:
                     for nv_i, (f_idx, bgr) in enumerate(
                         _iter_grid_nvdec(path, nvdec_targets, fps, nv_stats, cancel_cb)
                     ):
@@ -819,7 +819,7 @@ def extract_keyframes(
                             continue
                         ts_pts = nv_pts_sec.get(f_idx)
                         pending.append(proc_pool.submit(_build_candidate, f_idx, bgr, ts_pts))
-                        if len(pending) >= 3:
+                        if len(pending) >= 6:
                             candidates.append(pending.popleft().result())
                         if progress_cb and nv_i % 8 == 0:
                             frac = min(0.99, (nv_i + 1) / max(1, len(nvdec_targets)))

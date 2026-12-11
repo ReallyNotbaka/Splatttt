@@ -252,40 +252,40 @@ def test_preset_mapping_and_pipeline_defaults():
     assert Preset(name="DefaultCheck").recon_mode == "tsdf"
 
     fast = resolve_gsplat_preset("Fast Draft")
-    assert fast.steps == 3000
+    assert fast.steps == 2800
     assert fast.warmup_steps == 800
-    assert fast.mid_res_steps == 700
-    assert fast.cap_max == 200_000
+    assert fast.mid_res_steps == 1200
+    assert fast.cap_max == 180_000
     assert fast.max_dim == 960
     assert fast.sh_degree == 2
     assert fast.refine_start_iter == 400
     assert fast.refine_every == 100
     assert fast.refine_stop_iter == 2000
-    assert fast.reset_every == 1500
+    assert fast.reset_every == 800
 
     bal = resolve_gsplat_preset("Balanced")
-    assert bal.steps == 4500
-    assert bal.warmup_steps == 1000
-    assert bal.mid_res_steps == 1200
-    assert bal.cap_max == 300_000
+    assert bal.steps == 4000
+    assert bal.warmup_steps == 1100
+    assert bal.mid_res_steps == 1600
+    assert bal.cap_max == 250_000
     assert bal.max_dim == 1024
     assert bal.sh_degree == 2
     assert bal.refine_start_iter == 400
     assert bal.refine_every == 100
-    assert bal.refine_stop_iter == 3200
-    assert bal.reset_every == 1500
+    assert bal.refine_stop_iter == 2700
+    assert bal.reset_every == 1100
 
     high = resolve_gsplat_preset("High")
-    assert high.steps == 6000
-    assert high.warmup_steps == 1500
-    assert high.mid_res_steps == 1700
-    assert high.cap_max == 400_000
+    assert high.steps == 5000
+    assert high.warmup_steps == 1400
+    assert high.mid_res_steps == 2000
+    assert high.cap_max == 320_000
     assert high.max_dim == 1280
     assert high.sh_degree == 2
     assert high.refine_start_iter == 400
     assert high.refine_every == 100
-    assert high.refine_stop_iter == 4000
-    assert high.reset_every == 1500
+    assert high.refine_stop_iter == 3400
+    assert high.reset_every == 1400
 
     assert resolve_gsplat_preset("High (Custom)").name == "High"
     assert resolve_gsplat_preset("Ultra Sharp").name == "High"

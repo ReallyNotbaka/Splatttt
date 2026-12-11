@@ -14,6 +14,8 @@ what Trimesh, PyVista and the OBJ/glTF exporters expect.  The returned texture
 """
 
 from pathlib import Path
+import queue
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import cv2
@@ -511,7 +513,7 @@ def bake_highres_uv_texture(
     k1_cal: float = 0.0,
     device: str = "cuda",
     scene_type: str = "indoor",
-    max_bake_views: int = 48,
+    max_bake_views: int = 32,
     max_src_dim: int = 1600,
     target_tris: int = 90000,
     tex_size: Optional[int] = None,
@@ -532,7 +534,7 @@ def bake_highres_uv_texture(
     if tex_size is None:
         if n_views_used < 20:
             tex_size = 1024
-        elif n_views_used < 80:
+        elif n_views_used < 50:
             tex_size = 2048
         else:
             tex_size = 4096
@@ -627,18 +629,19 @@ def bake_highres_uv_texture(
     dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     store_dev = "cuda" if (dev == "cuda" and n_valid <= GPU_ACC_MAX_TEXELS) else "cpu"
 
-    pos_t = torch.as_tensor(pos_valid).to(store_dev)
-    nrm_t = F.normalize(torch.as_tensor(nrm_valid).to(store_dev), dim=-1)
-    fb_t = torch.as_tensor(fb_valid).to(store_dev)
-
-    m_log_s = torch.full((n_valid,), -float("inf"), dtype=torch.float32, device=store_dev)
-    acc_w = torch.zeros((n_valid,), dtype=torch.float32, device=store_dev)
-    acc_rgb = torch.zeros((n_valid, 3), dtype=torch.float32, device=store_dev)
-
     gain_idx_np = np.unique(
         np.linspace(0, n_valid - 1, min(n_valid, 80_000), dtype=np.int64)
     )
     gain_idx = torch.as_tensor(gain_idx_np).to(store_dev)
+
+    pos_t = torch.as_tensor(pos_valid).to(store_dev)
+    nrm_dtype = torch.float16 if store_dev == "cuda" else torch.float32
+    nrm_t = F.normalize(torch.as_tensor(nrm_valid).to(store_dev), dim=-1).to(nrm_dtype)
+    fb_gain_t = torch.as_tensor(fb_valid[gain_idx_np]).to(dev)
+
+    m_log_s = torch.full((n_valid,), -float("inf"), dtype=torch.float32, device=store_dev)
+    acc_w = torch.zeros((n_valid,), dtype=torch.float32, device=store_dev)
+    acc_rgb = torch.zeros((n_valid, 3), dtype=torch.float32, device=store_dev)
 
     caps: Optional["cv2.VideoCapture"] = None
     orig_w, orig_h = w_work, h_work
@@ -682,36 +685,31 @@ def bake_highres_uv_texture(
             video_path, highres_targets, w_hi, h_hi
         )
 
-    try:
-        with torch.no_grad():
-            for vi, i in enumerate(bake_views):
-                if cancel_cb and cancel_cb():
-                    raise RuntimeError("build cancelled by user")
+    frame_q: "queue.Queue[Optional[Tuple[int, Any]]]" = queue.Queue(maxsize=2)
+    stop_ev = threading.Event()
 
-                pose = poses[i]
-                depth_i = np.asarray(
-                    depths[idx_to_sub[i]] if is_sub else depths[i], dtype=np.float32
-                )
-                mask_i = np.asarray(
-                    masks[idx_to_sub[i]] if is_sub else masks[i]
-                )
-
-                rgb_hi = None
-                if hasattr(frames[i], "get_highres_rgb"):
-                    rgb_hi = frames[i].get_highres_rgb()
-                if rgb_hi is None and highres_frames_iter is not None:
+    def _decode_producer() -> None:
+        nonlocal highres_frames_iter
+        try:
+            for vi_p, i_p in enumerate(bake_views):
+                if stop_ev.is_set():
+                    break
+                rgb_hi_p = None
+                if hasattr(frames[i_p], "get_highres_rgb"):
+                    rgb_hi_p = frames[i_p].get_highres_rgb()
+                if rgb_hi_p is None and highres_frames_iter is not None:
                     try:
                         slot_i, f_rgb = next(highres_frames_iter)
-                        if slot_i == vi:
-                            rgb_hi = f_rgb
+                        if slot_i == vi_p:
+                            rgb_hi_p = f_rgb
                         else:
                             highres_frames_iter = None
                     except Exception:
                         highres_frames_iter = None
 
-                if rgb_hi is None:
-                    rgb_hi = _load_highres_frame(
-                        caps, frames[i], (w_work, h_work), intrinsics, k1_cal,
+                if rgb_hi_p is None:
+                    rgb_hi_p = _load_highres_frame(
+                        caps, frames[i_p], (w_work, h_work), intrinsics, k1_cal,
                         max_src_dim, map_cache,
                     )
                 else:
@@ -734,11 +732,63 @@ def bake_highres_uv_texture(
                                 k_hi, dist, np.eye(3, dtype=np.float64), k_hi, (w_hi, h_hi), cv2.CV_32FC1
                             )
                             map_cache[key] = maps
-                        rgb_hi = cv2.remap(
-                            rgb_hi, maps[0], maps[1], interpolation=cv2.INTER_LINEAR,
+                        rgb_hi_p = cv2.remap(
+                            rgb_hi_p, maps[0], maps[1], interpolation=cv2.INTER_LINEAR,
                             borderMode=cv2.BORDER_REPLICATE,
                         )
-                    rgb_hi = np.ascontiguousarray(rgb_hi)
+                    rgb_hi_p = np.ascontiguousarray(rgb_hi_p)
+
+                while not stop_ev.is_set():
+                    try:
+                        frame_q.put((vi_p, rgb_hi_p), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            try:
+                frame_q.put((-1, exc), timeout=0.2)
+            except queue.Full:
+                pass
+        finally:
+            if caps is not None:
+                try:
+                    caps.release()
+                except Exception:
+                    pass
+            if highres_frames_iter is not None:
+                try:
+                    highres_frames_iter.close()
+                except Exception:
+                    pass
+            try:
+                frame_q.put(None, timeout=0.2)
+            except queue.Full:
+                pass
+
+    prod_thread = threading.Thread(target=_decode_producer, daemon=True)
+    prod_thread.start()
+
+    try:
+        with torch.no_grad():
+            for _vi, i in enumerate(bake_views):
+                if cancel_cb and cancel_cb():
+                    raise RuntimeError("build cancelled by user")
+
+                item = frame_q.get()
+                if item is None:
+                    break
+                slot_got, payload = item
+                if slot_got == -1:
+                    raise payload
+                rgb_hi: NDArray[Any] = payload
+
+                pose = poses[i]
+                depth_i = np.asarray(
+                    depths[idx_to_sub[i]] if is_sub else depths[i], dtype=np.float32
+                )
+                mask_i = np.asarray(
+                    masks[idx_to_sub[i]] if is_sub else masks[i]
+                )
 
                 r_wc = torch.as_tensor(pose.r_wc.astype(np.float32)).to(dev)
                 t_wc = torch.as_tensor(pose.t_wc.astype(np.float32)).to(dev)
@@ -758,10 +808,8 @@ def bake_highres_uv_texture(
                     .view(1, 1, h_work, w_work)
                 )
 
-                def _project(idx: torch.Tensor):
-                    p = pos_t[idx].to(dev)
-                    nr = nrm_t[idx].to(dev)
-                    pc = (p - t_wc.unsqueeze(0)) @ r_wc
+                def _project_pts(p_in: torch.Tensor, nr_in: torch.Tensor):
+                    pc = (p_in - t_wc.unsqueeze(0)) @ r_wc
                     z = pc[:, 2]
                     in_front = z > 0.25
                     z_safe = torch.clamp(z, min=1e-3)
@@ -780,11 +828,10 @@ def bake_highres_uv_texture(
                         e_b = torch.empty(0, dtype=torch.bool, device=dev)
                         e_g = torch.empty((0, 2), dtype=torch.float32, device=dev)
                         return (
-                            e_f, e_f, e_f, e_f, e_f, e_f, e_f, e_b, e_g, e_f,
-                            e_f, e_f, idx[:0],
+                            e_f, e_f, e_f, e_f, e_f, e_f, e_b, e_g, e_f, e_f, e_f, in_local,
                         )
-                    p = p[in_local]
-                    nr = nr[in_local]
+                    p = p_in[in_local]
+                    nr = nr_in[in_local]
                     z = z[in_local]
                     u = u[in_local]
                     v = v[in_local]
@@ -804,63 +851,63 @@ def bake_highres_uv_texture(
                     )
                     dz = torch.abs(z - z_obs)
                     if scene_type == "outdoor":
-                        vis_tol = torch.clamp(0.022 * z, min=0.12, max=0.55)
-                        sig_d = torch.clamp(0.010 * z, min=0.05, max=0.22)
+                        vis_tol: Any = torch.clamp(0.022 * z, min=0.12, max=0.55)
+                        sig_d: Any = torch.clamp(0.010 * z, min=0.05, max=0.22)
                     else:
-                        vis_tol = torch.full_like(z, 0.22)
-                        sig_d = torch.full_like(z, 0.08)
+                        vis_tol = 0.22
+                        sig_d = 0.08
                     view_dir = F.normalize(t_wc.unsqueeze(0) - p, dim=-1)
                     cos_v = (nr * view_dir).sum(dim=-1)
-                    # COLMAP +Y points down, so a texel above the camera gives a
-                    # positive "looking up" ray component.
                     torch_la: Any = torch.linalg
                     dist = torch_la.vector_norm(p - t_wc.unsqueeze(0), dim=-1)
                     d_w_up = -(p[:, 1] - t_wc[1]) / torch.clamp(dist, min=1e-4)
                     ok = m_obs & (dz < vis_tol) & (cos_v > 0.10)
                     return (
-                        p, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u, v,
-                        idx[in_local],
+                        z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u, v, in_local,
                     )
 
                 # --- exposure gain from a quick texel subsample -----------------
-                _, _, _, _, _, _, _, ok_g, grid_g, up_g, _, _, ok_glob_g = _project(gain_idx)
+                p_g = pos_t[gain_idx].to(dev)
+                nr_g = nrm_t[gain_idx].to(dev, dtype=torch.float32)
+                _, _, _, _, _, _, ok_g, grid_g, up_g, _, _, in_loc_g = _project_pts(p_g, nr_g)
                 gain = torch.ones(3, dtype=torch.float32, device=dev)
-                if int(ok_g.sum()) >= 32:
+                ok_g_idx = torch.nonzero(ok_g, as_tuple=False).squeeze(-1)
+                if ok_g_idx.numel() >= 32:
                     rgb_g = (
                         F.grid_sample(
-                            rgb_t, grid_g[:, :, ok_g, :], mode="bilinear",
+                            rgb_t, grid_g[:, :, ok_g_idx, :], mode="bilinear",
                             padding_mode="border", align_corners=True,
                         )
                         .squeeze(0)
                         .squeeze(1)
                         .T
                     )
-                    fb_g = fb_t[ok_glob_g][ok_g].to(dev)
-                    sky_g = _sky_pixels(rgb_g, up_g[ok_g], scene_type == "outdoor")
-                    bright = (
-                        (rgb_g.mean(dim=-1) > 25.0)
-                        & (rgb_g.mean(dim=-1) < 235.0)
-                        & (~sky_g)
-                    )
-                    if int(bright.sum()) >= 32:
-                        ratio = (fb_g[bright] + 8.0) / (rgb_g[bright] + 8.0)
+                    fb_g = fb_gain_t[in_loc_g[ok_g_idx]]
+                    sky_g = _sky_pixels(rgb_g, up_g[ok_g_idx], scene_type == "outdoor")
+                    lum_g = rgb_g.mean(dim=-1)
+                    bright_idx = torch.nonzero(
+                        (lum_g > 25.0) & (lum_g < 235.0) & (~sky_g), as_tuple=False
+                    ).squeeze(-1)
+                    if bright_idx.numel() >= 32:
+                        ratio = (fb_g[bright_idx] + 8.0) / (rgb_g[bright_idx] + 8.0)
                         gain = torch.median(ratio, dim=0).values.clamp(0.75, 1.35)
 
                 s_bonus = float(np.clip(frames[i].sharpness / med_sharp, 0.75, 1.35))
+                feather = max(8.0, 0.08 * min(w_work, h_work))
 
                 # --- full streamed projection ----------------------------------
                 for start in range(0, n_valid, TEXEL_CHUNK):
                     end = min(start + TEXEL_CHUNK, n_valid)
-                    idx = torch.arange(start, end, dtype=torch.long, device=store_dev)
-                    _, z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px, ok_glob = _project(idx)
-                    n_ok = int(ok.sum())
-                    if n_ok == 0:
+                    p_c = pos_t[start:end].to(dev)
+                    nr_c = nrm_t[start:end].to(dev, dtype=torch.float32)
+                    z, u_n, v_n, dz, sig_d, cos_v, ok, grid, d_w_up, u_px, v_px, in_loc = _project_pts(p_c, nr_c)
+                    ok_idx_loc = torch.nonzero(ok, as_tuple=False).squeeze(-1)
+                    if ok_idx_loc.numel() == 0:
                         continue
 
-                    ok_idx = ok_glob[ok]
                     rgb_ok = (
                         F.grid_sample(
-                            rgb_t, grid[:, :, ok, :], mode="bilinear",
+                            rgb_t, grid[:, :, ok_idx_loc, :], mode="bilinear",
                             padding_mode="border", align_corners=True,
                         )
                         .squeeze(0)
@@ -869,32 +916,28 @@ def bake_highres_uv_texture(
                     )
                     rgb_ok = torch.clamp(rgb_ok * gain.unsqueeze(0), 0.0, 255.0)
 
-                    # Drop bright sky seen along up-looking rays (outdoor only).
-                    sky = _sky_pixels(rgb_ok, d_w_up[ok], scene_type == "outdoor")
-                    keep = ~sky
-                    if not bool(keep.any()):
-                        continue
-                    if bool(keep.all()):
-                        sel = ok
+                    if scene_type == "outdoor":
+                        sky = _sky_pixels(rgb_ok, d_w_up[ok_idx_loc], True)
+                        keep_loc = torch.nonzero(~sky, as_tuple=False).squeeze(-1)
+                        if keep_loc.numel() == 0:
+                            continue
+                        sel = ok_idx_loc[keep_loc]
+                        rgb_ok = rgb_ok[keep_loc]
                     else:
-                        sel = torch.zeros_like(ok)
-                        sel[ok] = keep
-                    ok_idx = ok_glob[sel]
-                    rgb_ok = rgb_ok[keep]
+                        sel = ok_idx_loc
 
+                    ok_glob = in_loc[sel] + start
                     cos_ok = cos_v[sel]
                     vig = torch.clamp(
                         1.0 - 0.55 * (u_n[sel].pow(2) + v_n[sel].pow(2)) * 0.5, min=0.12
                     )
-                    # Smooth 8% frustum-border feather: hard frustum edges are
-                    # what leaves straight seam cuts across a surface.
                     border_u = torch.minimum(u_px[sel], (w_work - 1.0) - u_px[sel])
                     border_v = torch.minimum(v_px[sel], (h_work - 1.0) - v_px[sel])
-                    feather = max(8.0, 0.08 * min(w_work, h_work))
                     edge_fade = torch.clamp(
                         torch.minimum(border_u, border_v) / feather, 0.05, 1.0
                     )
-                    depth_agree = torch.exp(-((dz[sel] / sig_d[sel]) ** 2))
+                    sig_sel = sig_d[sel] if isinstance(sig_d, torch.Tensor) else sig_d
+                    depth_agree = torch.exp(-((dz[sel] / sig_sel) ** 2))
                     base_score = (
                         torch.clamp(cos_ok, min=0.05, max=1.0).pow(2.0)
                         * vig
@@ -905,7 +948,7 @@ def bake_highres_uv_texture(
                     )
                     log_s = 6.0 * torch.log(base_score.clamp(min=1e-6))
 
-                    cur = ok_idx.to(store_dev)
+                    cur = ok_glob.to(store_dev)
                     prev_m = m_log_s[cur]
                     new_m = torch.maximum(prev_m, log_s.to(store_dev))
                     decay = torch.exp(prev_m - new_m)
@@ -919,13 +962,13 @@ def bake_highres_uv_texture(
 
                 del r_wc, t_wc, rgb_t, d_t, m_t
     finally:
-        if caps is not None:
-            caps.release()
-        if highres_frames_iter is not None:
+        stop_ev.set()
+        while not frame_q.empty():
             try:
-                highres_frames_iter.close()
-            except Exception:
-                pass
+                frame_q.get_nowait()
+            except queue.Empty:
+                break
+        prod_thread.join(timeout=3.0)
 
     if int(n_valid) > 0:
         has_col = acc_w > 1e-6
@@ -939,7 +982,7 @@ def bake_highres_uv_texture(
             cols = xs[seen]
             tex_rgb[rows, cols] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
 
-    del m_log_s, acc_w, acc_rgb, pos_t, nrm_t, fb_t, gain_idx
+    del m_log_s, acc_w, acc_rgb, pos_t, nrm_t, fb_gain_t, gain_idx
     if dev == "cuda":
         torch.cuda.empty_cache()
 

@@ -258,13 +258,15 @@ def _run_gpu_matched_colmap_sfm(
         pass
 
     active_backend = _detect_learned_feature_backend(feature_backend, device)
-    ext_res = None
+    match_dtype = torch.float16 if device == "cuda" else torch.float32
+    kps_list: List[NDArray[Any]] = []
+    des_gpu: List[Optional[torch.Tensor]] = []
+    learned_ok = False
     if active_backend in ("aliked", "disk"):
         try:
             if progress_cb:
                 progress_cb(0.32, f"extracting {active_backend.upper()} features for {m} anchor keyframes...")
             t0_sift = time.perf_counter()
-            ext_res: Optional[List[Tuple[NDArray[Any], Optional[NDArray[Any]]]]] = []
             if active_backend == "aliked":
                 from lightglue import ALIKED
 
@@ -272,17 +274,21 @@ def _run_gpu_matched_colmap_sfm(
                 extractor: Any = aliked_cls(max_num_keypoints=2048).eval().to(device)
                 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
                     for fr in anchor_frames:
+                        if cancel_cb and cancel_cb():
+                            raise RuntimeError("build cancelled by user")
                         img_t = torch.as_tensor(fr.rgb).to(device=device, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
                         feats = extractor.extract(img_t)
-                        kps = np.asarray(feats["keypoints"][0].detach().float().cpu(), dtype=np.float32)
-                        des = np.asarray(feats["descriptors"][0].detach().float().cpu(), dtype=np.float32)
-                        valid_kp = (kps[:, 0] >= 0) & (kps[:, 0] < w) & (kps[:, 1] >= 0) & (kps[:, 1] < h)
-                        kps, des = kps[valid_kp], des[valid_kp]
-                        if len(kps) < 8:
-                            ext_res.append((np.zeros((0, 2), dtype=np.float32), None))
+                        kp_t = feats["keypoints"][0].detach().float()
+                        des_t = feats["descriptors"][0].detach()
+                        valid_t = (kp_t[:, 0] >= 0) & (kp_t[:, 0] < w) & (kp_t[:, 1] >= 0) & (kp_t[:, 1] < h)
+                        kp_v = kp_t[valid_t]
+                        des_v = des_t[valid_t]
+                        if int(kp_v.shape[0]) < 8:
+                            kps_list.append(np.zeros((0, 2), dtype=np.float32))
+                            des_gpu.append(None)
                         else:
-                            des_n = des / (np.linalg.norm(des, axis=1, keepdims=True) + 1e-7)
-                            ext_res.append((kps.astype(np.float32), des_n.astype(np.float32)))
+                            kps_list.append(np.asarray(kp_v.cpu(), dtype=np.float32))
+                            des_gpu.append(F.normalize(des_v.to(dtype=match_dtype), dim=-1))
                 del extractor
             else:
                 import kornia.feature as KF  # type: ignore
@@ -304,27 +310,33 @@ def _run_gpu_matched_colmap_sfm(
                         )
                         feats_batch = extractor(imgs_t, n=2048, pad_if_not_divisible=True)
                         for feats in feats_batch:
-                            kps = np.asarray(feats.keypoints.detach().float().cpu(), dtype=np.float32)
-                            des = np.asarray(feats.descriptors.detach().float().cpu(), dtype=np.float32)
-                            valid_kp = (kps[:, 0] >= 0) & (kps[:, 0] < w) & (kps[:, 1] >= 0) & (kps[:, 1] < h)
-                            kps, des = kps[valid_kp], des[valid_kp]
-                            if len(kps) < 8:
-                                ext_res.append((np.zeros((0, 2), dtype=np.float32), None))
+                            kp_t = feats.keypoints.detach().float()
+                            des_t = feats.descriptors.detach()
+                            valid_t = (kp_t[:, 0] >= 0) & (kp_t[:, 0] < w) & (kp_t[:, 1] >= 0) & (kp_t[:, 1] < h)
+                            kp_v = kp_t[valid_t]
+                            des_v = des_t[valid_t]
+                            if int(kp_v.shape[0]) < 8:
+                                kps_list.append(np.zeros((0, 2), dtype=np.float32))
+                                des_gpu.append(None)
                             else:
-                                des_n = des / (np.linalg.norm(des, axis=1, keepdims=True) + 1e-7)
-                                ext_res.append((kps.astype(np.float32), des_n.astype(np.float32)))
+                                kps_list.append(np.asarray(kp_v.cpu(), dtype=np.float32))
+                                des_gpu.append(F.normalize(des_v.to(dtype=match_dtype), dim=-1))
                 del extractor
             if str(device).startswith("cuda"):
                 torch.cuda.empty_cache()
             meta["sift_extract_s"] = time.perf_counter() - t0_sift
             meta["feature_backend"] = active_backend
-        except Exception:
-            ext_res = None
+            learned_ok = True
+        except Exception as exc:
+            if (cancel_cb and cancel_cb()) or "cancelled" in str(exc).lower():
+                raise
+            kps_list.clear()
+            des_gpu.clear()
             active_backend = "sift"
             if str(device).startswith("cuda"):
                 torch.cuda.empty_cache()
 
-    if ext_res is None:
+    if not learned_ok:
         if progress_cb:
             progress_cb(0.32, f"extracting RootSIFT for {m} anchor keyframes...")
 
@@ -346,19 +358,16 @@ def _run_gpu_matched_colmap_sfm(
 
         meta["sift_extract_s"] = time.perf_counter() - t0_sift
         meta["feature_backend"] = "sift"
+        kps_list = [r[0] for r in ext_res]
+        for _, rs in ext_res:
+            if rs is not None and len(rs) >= 8:
+                t = torch.as_tensor(rs).to(device=device, dtype=match_dtype)
+                des_gpu.append(F.normalize(t, dim=-1))
+            else:
+                des_gpu.append(None)
 
     if cancel_cb and cancel_cb():
         raise RuntimeError("build cancelled by user")
-
-    kps_list = [r[0] for r in ext_res]
-    match_dtype = torch.float16 if device == "cuda" else torch.float32
-    des_gpu: List[Optional[torch.Tensor]] = []
-    for _, rs in ext_res:
-        if rs is not None and len(rs) >= 8:
-            t = torch.as_tensor(rs).to(device=device, dtype=match_dtype)
-            des_gpu.append(F.normalize(t, dim=-1))
-        else:
-            des_gpu.append(None)
 
     coarse_ratio = 0.85 if active_backend in ("aliked", "disk") else 0.75
     pair_list = _build_sift_anchor_pairs(m, des_gpu, device, coarse_ratio=coarse_ratio)
@@ -387,16 +396,17 @@ def _run_gpu_matched_colmap_sfm(
                     des_pad[idx_m, : len(d_t)] = d_t
                     lengths[idx_m] = len(d_t)
 
-            batch_sz = 64
+            batch_sz = 128
             pairs_arr = np.asarray(pair_list, dtype=np.int64)
+            pairs_gpu = torch.as_tensor(pairs_arr, device=device)
             col_ar = torch.arange(max_k, device=device).view(1, 1, -1)
             row_ar = torch.arange(max_k, device=device).view(1, -1)
             for s0 in range(0, len(pairs_arr), batch_sz):
                 if cancel_cb and cancel_cb():
                     raise RuntimeError("build cancelled by user")
                 chunk = pairs_arr[s0 : s0 + batch_sz]
-                ia_t = torch.as_tensor(chunk[:, 0]).to(device)
-                ib_t = torch.as_tensor(chunk[:, 1]).to(device)
+                ia_t = pairs_gpu[s0 : s0 + batch_sz, 0]
+                ib_t = pairs_gpu[s0 : s0 + batch_sz, 1]
                 da_b = des_pad[ia_t]
                 db_b = des_pad[ib_t]
                 la = lengths[ia_t]
@@ -422,7 +432,7 @@ def _run_gpu_matched_colmap_sfm(
                     parts = np.split(stacked, splits) if len(good_rows) > 1 else [stacked]
                     for r_i, m_arr in zip(good_rows, parts):
                         gpu_matches[(int(chunk[r_i, 0]), int(chunk[r_i, 1]))] = m_arr
-            del des_pad, lengths, col_ar, row_ar
+            del des_pad, lengths, col_ar, row_ar, pairs_gpu
         else:
             for p_idx, (a, b) in enumerate(pair_list):
                 if p_idx % 200 == 0 and cancel_cb and cancel_cb():
@@ -450,16 +460,16 @@ def _run_gpu_matched_colmap_sfm(
     # CPU verification and mapping view-graph cost without breaking loop closures.
     if m > 60 and len(gpu_matches) > 0:
         kept_pairs = {
-            key for key in gpu_matches.keys() if int(key[1]) - int(key[0]) <= 9
+            key for key in gpu_matches.keys() if int(key[1]) - int(key[0]) <= 6
         }
         nonsq_by_anchor: Dict[int, List[Tuple[int, int, int]]] = {}
         for (a, b), m_arr in gpu_matches.items():
-            if int(b) - int(a) <= 9:
+            if int(b) - int(a) <= 6:
                 continue
             nonsq_by_anchor.setdefault(int(a), []).append((len(m_arr), int(a), int(b)))
         for a, lst in nonsq_by_anchor.items():
             lst.sort(key=lambda x: x[0], reverse=True)
-            kept_pairs.update((aa, bb) for _, aa, bb in lst[:10])
+            kept_pairs.update((aa, bb) for _, aa, bb in lst[:6])
         gpu_matches = {k: v for k, v in gpu_matches.items() if k in kept_pairs}
 
     if device == "cuda":
@@ -534,8 +544,25 @@ def _run_gpu_matched_colmap_sfm(
             gpo = pycolmap.GlobalPipelineOptions()
             if hasattr(gpo, "random_seed"):
                 gpo.random_seed = 42
-            if hasattr(gpo, "mapper") and hasattr(gpo.mapper, "ba_num_iterations"):
-                gpo.mapper.ba_num_iterations = 2
+            if hasattr(gpo, "mapper"):
+                mp: Any = gpo.mapper
+                if hasattr(mp, "ba_num_iterations"):
+                    mp.ba_num_iterations = 2
+                ba_opts: Any = getattr(mp, "bundle_adjustment", None)
+                ceres_opts: Any = getattr(ba_opts, "ceres", None) if ba_opts is not None else None
+                if ceres_opts is not None:
+                    if hasattr(ceres_opts, "min_num_residuals_for_cpu_multi_threading"):
+                        ceres_opts.min_num_residuals_for_cpu_multi_threading = 5000
+                    if hasattr(ceres_opts, "auto_select_solver_type"):
+                        ceres_opts.auto_select_solver_type = True
+                    if hasattr(ceres_opts, "max_num_images_direct_dense_cpu_solver"):
+                        ceres_opts.max_num_images_direct_dense_cpu_solver = 160
+                    so: Any = getattr(ceres_opts, "solver_options", None)
+                    if so is not None:
+                        if hasattr(so, "max_num_iterations"):
+                            so.max_num_iterations = 50
+                        if hasattr(so, "function_tolerance"):
+                            so.function_tolerance = 1e-4
             try:
                 maps_g = pycolmap.global_mapping(db_path, img_dir, out_global, options=gpo)
                 if maps_g:
@@ -567,7 +594,7 @@ def _run_gpu_matched_colmap_sfm(
         if (
             best_rec is None
             or best_rec.num_reg_images() < max(3, int(0.75 * m))
-            or glomap_good < max(3, int(0.95 * m))
+            or glomap_good < max(3, int(0.88 * m))
             or glomap_jumps >= 2
             or glomap_max_ratio > 5.0
         ):
@@ -690,8 +717,11 @@ def _localize_non_anchor_frames_chained(
         p1, st1, _ = cv2.calcOpticalFlowPyrLK(grays[curr_idx], grays[next_idx], p0, np.empty_like(p0), winSize=(21, 21), maxLevel=3)
         p0r, st2, _ = cv2.calcOpticalFlowPyrLK(grays[next_idx], grays[curr_idx], p1, np.empty_like(p1), winSize=(21, 21), maxLevel=3)
         fb_err = np.linalg.norm((p0 - p0r).reshape(-1, 2), axis=1)
-        good = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 1.8)
-        if np.sum(good) < 12:
+        st_ok = (st1.ravel() == 1) & (st2.ravel() == 1)
+        good = st_ok & (fb_err < 1.0)
+        if int(np.sum(good)) < 20:
+            good = st_ok & (fb_err < 1.8)
+        if int(np.sum(good)) < 12:
             return None
 
         pts_3d_good = pts_3d[good].astype(np.float64)
@@ -702,13 +732,24 @@ def _localize_non_anchor_frames_chained(
             p_good,
             k64,
             dist,
-            iterationsCount=120,
-            reprojectionError=6.0,
-            confidence=0.995,
+            iterationsCount=150,
+            reprojectionError=2.5,
+            confidence=0.999,
             flags=cv2.SOLVEPNP_EPNP,
         )
         if not ok or getattr(inliers, "size", 0) < 12:
-            return None
+            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                pts_3d_good,
+                p_good,
+                k64,
+                dist,
+                iterationsCount=120,
+                reprojectionError=6.0,
+                confidence=0.995,
+                flags=cv2.SOLVEPNP_EPNP,
+            )
+            if not ok or getattr(inliers, "size", 0) < 12:
+                return None
 
         inl = np.asarray(inliers, dtype=np.intp).ravel()
         try:
@@ -1197,7 +1238,7 @@ def estimate_sfm_poses(
         anchor_cap = max(12, min(500, int(max_anchors)))
     else:
         dur_sec = max(1.0, float(frames[-1].timestamp - frames[0].timestamp)) if len(frames) >= 2 else 1.0
-        anchor_cap = int(np.clip(round(dur_sec * 0.8), 140, 360))
+        anchor_cap = int(np.clip(round(dur_sec * 0.45), 64, 140))
 
     if n <= anchor_cap:
         anchor_indices = np.arange(n, dtype=int)
@@ -1241,8 +1282,14 @@ def estimate_sfm_poses(
         k1_cal = 0.0
     k_mat = np.array([[f_cal, 0.0, cx_cal], [0.0, f_cal, cy_cal], [0.0, 0.0, 1.0]], dtype=np.float32)
 
-    # Scale normalization: compute median sparse point depth and scale to 1.0
-    all_raw_z: List[float] = []
+    pts3d_xyz: Dict[int, NDArray[Any]] = {
+        int(pid): np.asarray(p3.xyz, dtype=np.float64)
+        for pid, p3 in rec.points3D.items()
+    }
+
+    # Single pass over registered images: extract 2D-3D tracks once and compute median depth
+    im_cache: List[Tuple[int, NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]] = []
+    all_raw_z_chunks: List[NDArray[Any]] = []
     for im in rec.images.values():
         if not getattr(im, "has_pose", True):
             continue
@@ -1250,15 +1297,32 @@ def estimate_sfm_poses(
             cfw = im.cam_from_world()
         except Exception:
             continue
+        a_local = int(Path(im.name).stem)
         r_cw = np.asarray(cfw.rotation.matrix(), dtype=np.float64)
         t_cw = np.asarray(cfw.translation, dtype=np.float64)
+        raw_xyz_list: List[NDArray[Any]] = []
+        raw_xy_list: List[Any] = []
         for p2d in im.points2D:
-            if p2d.has_point3D() and p2d.point3D_id in rec.points3D:
-                p3 = rec.points3D[p2d.point3D_id]
-                z_v = float((r_cw @ np.asarray(p3.xyz, dtype=np.float64) + t_cw)[2])
-                if z_v > 1e-4:
-                    all_raw_z.append(z_v)
-    med_colmap_z = float(np.median(all_raw_z)) if len(all_raw_z) >= 10 else 1.0
+            if p2d.has_point3D():
+                xyz_p = pts3d_xyz.get(int(p2d.point3D_id))
+                if xyz_p is not None:
+                    raw_xyz_list.append(xyz_p)
+                    raw_xy_list.append(p2d.xy)
+        if not raw_xyz_list:
+            continue
+        xyz_raw_arr = np.asarray(raw_xyz_list, dtype=np.float64)
+        xy_raw_arr = np.asarray(raw_xy_list, dtype=np.float64)
+        z_raw = xyz_raw_arr @ r_cw[2] + t_cw[2]
+        z_pos = z_raw[z_raw > 1e-4]
+        if z_pos.size > 0:
+            all_raw_z_chunks.append(z_pos)
+        im_cache.append((a_local, r_cw, t_cw, xyz_raw_arr, xy_raw_arr))
+
+    if all_raw_z_chunks:
+        all_raw_z_arr = np.concatenate(all_raw_z_chunks)
+        med_colmap_z = float(np.median(all_raw_z_arr)) if all_raw_z_arr.size >= 10 else 1.0
+    else:
+        med_colmap_z = 1.0
     s_col_norm = 1.0 / max(med_colmap_z, 1e-4)
 
     raw_poses: List[Optional[CameraPose]] = [None] * n
@@ -1267,7 +1331,6 @@ def estimate_sfm_poses(
     anchor_valid_indices: List[int] = []
     min_anchors = 18 if len(anchor_indices) >= 20 else 8
 
-    pts3d_map = rec.points3D
     cam_model_str = str(getattr(cam, "model", ""))
     cam_params_raw = getattr(cam, "params", None)
     fast_radial_proj = (
@@ -1285,31 +1348,15 @@ def estimate_sfm_poses(
             float(cam_params_raw[3]),
         )
 
-    for im in rec.images.values():
-        if not getattr(im, "has_pose", True):
-            continue
-        try:
-            cfw = im.cam_from_world()
-        except Exception:
-            continue
-        a_local = int(Path(im.name).stem)
+    for a_local, r_cw, t_cw_raw, xyz_raw_arr, xy_obs_arr in im_cache:
         orig_idx = int(anchor_indices[a_local])
-        r_cw = np.asarray(cfw.rotation.matrix(), dtype=np.float64)
-        t_cw = np.asarray(cfw.translation, dtype=np.float64) * s_col_norm
+        if len(xyz_raw_arr) < min_anchors:
+            continue
+        t_cw = t_cw_raw * s_col_norm
         r_wc = r_cw.T
         t_wc = -r_wc @ t_cw
 
-        raw_xyz_list: List[Any] = []
-        raw_xy_list: List[Any] = []
-        for p2d in im.points2D:
-            if p2d.has_point3D() and p2d.point3D_id in pts3d_map:
-                raw_xyz_list.append(pts3d_map[p2d.point3D_id].xyz)
-                raw_xy_list.append(p2d.xy)
-        if len(raw_xyz_list) < min_anchors:
-            continue
-
-        xyz_w_arr = np.asarray(raw_xyz_list, dtype=np.float64) * s_col_norm
-        xy_obs_arr = np.asarray(raw_xy_list, dtype=np.float64)
+        xyz_w_arr = xyz_raw_arr * s_col_norm
         xyz_c_arr = xyz_w_arr @ r_cw.T + t_cw[None, :]
         z_ok = xyz_c_arr[:, 2] > 0.05
         if int(np.sum(z_ok)) < min_anchors:
@@ -1479,27 +1526,6 @@ def estimate_sfm_poses(
             r_interp = slerp([alpha])[0].as_matrix()
             poses.append(CameraPose(r_wc=r_interp, t_wc=t_interp, valid=False))
 
-    # Apply light 5-frame Gaussian smoothing [0.1, 0.2, 0.4, 0.2, 0.1] to non-anchor t_wc only (pinning anchors fixed)
-    # Only smooth valid frames and never blur across unlocalized gaps or large jumps
-    w_offsets = [-2, -1, 0, 1, 2]
-    w_weights = [0.1, 0.2, 0.4, 0.2, 0.1]
-    all_ts = np.array([p.t_wc for p in poses], dtype=np.float64)
-    clean_anchor_set = set(anchor_valid_indices)
-    step_thresh = max(1.8 * med_anchor_step, 0.05)
-    for i in range(n):
-        if i not in clean_anchor_set and poses[i].valid:
-            valid_ts: List[NDArray[Any]] = []
-            valid_wts: List[float] = []
-            for offset, wt in zip(w_offsets, w_weights):
-                idx = i + offset
-                if 0 <= idx < n and poses[idx].valid:
-                    if np.linalg.norm(all_ts[idx] - all_ts[i]) < step_thresh:
-                        valid_ts.append(all_ts[idx])
-                        valid_wts.append(wt)
-            if valid_wts:
-                valid_wts_arr = np.array(valid_wts, dtype=np.float64)
-                valid_wts_arr /= np.sum(valid_wts_arr)
-                poses[i].t_wc = np.sum(np.array(valid_ts) * valid_wts_arr[:, None], axis=0)
 
     n_pts_total = rec.num_points3D()
     if progress_cb:
